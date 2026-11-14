@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.venv/
+build/
+dist/
+*.spec
+*.exe
+stockfish-release.zip
+live-smoke-profile.npz
+*.jsonl

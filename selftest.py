@@ -1,0 +1,392 @@
+"""Meaningful engine, rules, and image-recognition regression checks."""
+import json
+from pathlib import Path
+import random
+import tempfile
+import unittest
+
+import chess
+from PIL import Image, ImageDraw, ImageFont
+
+from core import Engine, VisionReader, ReferenceReader, AutoReader, recognize_frame, track_position, reconcile, screen_square, resource, fit_image_board
+
+
+def render(board, size=640, flipped=False, highlight=()):
+    image = Image.new("RGB", (size, size))
+    d = ImageDraw.Draw(image)
+    cell = size / 8
+    font = ImageFont.truetype("C:/Windows/Fonts/seguisym.ttf", int(cell*.72))
+    glyphs = dict(zip("KQRBNPkqrbnp", "♚♛♜♝♞♟♚♛♜♝♞♟"))
+    for row in range(8):
+        for col in range(8):
+            sq = screen_square(row, col, flipped)
+            bg = (227, 232, 216) if (row+col) % 2 == 0 else (119, 146, 140)
+            if sq in highlight:
+                bg = (195, 199, 107)
+            d.rectangle((col*cell, row*cell, (col+1)*cell, (row+1)*cell), fill=bg)
+            p = board.piece_at(sq)
+            if p:
+                fill = (250, 249, 238) if p.color else (25, 35, 44)
+                stroke = (32, 42, 50) if p.color else (236, 239, 230)
+                d.text(((col+.5)*cell, (row+.50)*cell), glyphs[p.symbol()], font=font,
+                       anchor="mm", fill=fill, stroke_width=1, stroke_fill=stroke)
+    return image
+
+
+class Checks(unittest.TestCase):
+    def test_reacquire_flipped_new_game_using_last_board_location(self):
+        from detector import find_board
+        with tempfile.TemporaryDirectory() as d:
+            reader=AutoReader(profile=Path(d)/"pieces.npz")
+            first=chess.Board();reader.learn(render(first,size=720))
+            for san in ("f3","e5","g4","Qh4#"):first.push_san(san)
+            reader.read(render(first,size=720))
+            reader.reset_frame_cache()
+            self.assertIsNone(reader.learned._previous_tiles)
+            screen=Image.new("RGB",(1920,1080),"#30343b")
+            hint=(40,70,760,790)
+            self.assertIsNone(find_board(screen,reader,hint=hint))
+            second=chess.Board();second.push_san("d4")
+            screen.paste(render(second,size=720,flipped=True),(40,70))
+            found=find_board(screen,reader,hint=hint)
+            self.assertIsNotNone(found)
+            self.assertEqual(found.box,hint)
+            self.assertTrue(found.flipped)
+            self.assertEqual(found.reading[0],second.board_fen())
+            from core import opening_position
+            self.assertEqual(opening_position(found.reading[0]).fen(),second.fen())
+
+    def test_opening_recovery_includes_turn_rights_and_third_ply(self):
+        from core import opening_position, rotate_placement
+        board=chess.Board()
+        for san in ("d4","Nf6","c4"):
+            board.push_san(san)
+            recovered=opening_position(board.board_fen())
+            self.assertIsNotNone(recovered)
+            self.assertEqual(recovered.fen(),board.fen())
+        rotated=rotate_placement(board.board_fen())
+        self.assertEqual(rotate_placement(rotated),board.board_fen())
+
+    def test_changed_square_cache_keeps_every_piece_correct(self):
+        board = chess.Board(); reader = VisionReader(); image = render(board)
+        reader.learn(image)
+        reader.read(image)
+        self.assertEqual(reader.last_changed_count, 0)
+        board.push_uci("e2e4")
+        found, _, uncertain = reader.read(render(board))
+        self.assertEqual(reader.last_changed_count, 2)
+        self.assertEqual(found, board.board_fen())
+        self.assertFalse(uncertain)
+
+    def test_quality_icons_and_fast_engine(self):
+        from core import move_grade, GRADES
+        board=chess.Board(); pv=[chess.Move.from_uci(x) for x in ("e2e4","e7e5","g1f3")]
+        self.assertEqual(move_grade(board,pv,40,40,30),"Best")
+        self.assertEqual(move_grade(board,pv,40,40,-120),"Great")
+        self.assertEqual(move_grade(board,pv,-400,40,30),"Blunder")
+        self.assertEqual(move_grade(board,pv,-100,40,30),"Inaccuracy")
+        engine=Engine()
+        try:
+            engine.start();result=engine.analyse(board,1000,True,seconds=.06)
+            self.assertIn(chess.Move.from_uci(result["move"]),board.legal_moves)
+            self.assertIn(result["quality"],GRADES)
+            self.assertGreater(result["analysis_ms"],0)
+        finally:engine.close()
+
+    def test_find_board_on_desktop_and_relocate(self):
+        from detector import find_board
+        expected = "rnb1kbnr/pppp1ppp/5q2/2P1p3/8/6P1/PP1PPP1P/RNBQKBNR"
+        with tempfile.TemporaryDirectory() as d:
+            reader = AutoReader(profile=Path(d)/"profile.npz")
+            for size, x, y in ((520,180,140), (400,920,280)):
+                desktop = Image.new("RGB", (1600,1000), "#30343b")
+                ImageDraw.Draw(desktop).rectangle((0,0,1600,80), fill="#eeeeee")
+                board = Image.open(resource("reference_fixture.png")).resize((size,size))
+                desktop.paste(board, (x,y))
+                found = find_board(desktop, reader)
+                self.assertIsNotNone(found)
+                self.assertLess(max(abs(a-b) for a,b in zip(found.box,(x,y,x+size,y+size))), 7)
+                self.assertEqual(found.reading[0], expected)
+            self.assertIsNone(find_board(Image.new("RGB", (1280,800), "#30343b"), reader))
+
+    def test_auto_learns_opening_then_reads_every_move(self):
+        from detector import find_board
+        with tempfile.TemporaryDirectory() as d:
+            reader = AutoReader(profile=Path(d)/"profile.npz")
+            board = chess.Board()
+            def desktop():
+                image = Image.new("RGB",(1920,1080),"#30343b")
+                image.paste(render(board,size=720),(40,70))
+                return image
+            found = find_board(desktop(), reader)
+            self.assertIsNotNone(found)
+            self.assertEqual(found.reading[0], board.board_fen())
+            previous = board.copy()
+            for san in ("e4","e5","Nf3","Nc6","Bc4","Nf6","d3","Bc5","O-O","d6"):
+                board.push_san(san)
+                reading, _, _, _ = recognize_frame(reader, desktop().crop(found.box), locked=found.flipped)
+                self.assertEqual(reading[0], board.board_fen(), san)
+                tracked, moves = track_position(previous, reading[0])
+                self.assertEqual(tracked.fen(), board.fen())
+                previous = tracked
+
+    def test_neon_arrow_maps_to_screen_squares_in_both_directions(self):
+        from overlay import paint_arrow
+        class Canvas:
+            def __getattr__(self, _):
+                return lambda *args, **kwargs: None
+        move = chess.Move.from_uci("e2e4")
+        self.assertEqual(paint_arrow(Canvas(), move, 800, 800, False), (450., 450., 100.))
+        self.assertEqual(paint_arrow(Canvas(), move, 800, 800, True), (350., 350., 100.))
+
+    def test_auto_direction_is_independent_of_players_colour(self):
+        image = Image.open(resource("reference_fixture.png")).convert("RGB")
+        with tempfile.TemporaryDirectory() as d:
+            reader = AutoReader(profile=Path(d)/"new.npz")
+            reading, bounds, flipped, method = recognize_frame(reader, image, my_color=chess.BLACK)
+            self.assertFalse(flipped)
+            self.assertFalse(reading[2])
+            self.assertEqual(reading[0], "rnb1kbnr/pppp1ppp/5q2/2P1p3/8/6P1/PP1PPP1P/RNBQKBNR")
+
+    def test_two_moves_between_scans(self):
+        board = chess.Board()
+        target = board.copy()
+        target.push_uci("e2e4"); target.push_uci("c7c5")
+        found, moves = track_position(board, target.board_fen())
+        self.assertEqual([m.uci() for m in moves], ["e2e4", "c7c5"])
+        self.assertEqual(found.fen(), target.fen())
+        target.push_uci("g1f3")
+        with self.assertRaises(ValueError):
+            track_position(board, target.board_fen())
+
+    def test_saved_piece_theme_is_reused(self):
+        with tempfile.TemporaryDirectory() as d:
+            file = Path(d)/"theme.npz"
+            reader = AutoReader(profile=file)
+            reader.learn(render(chess.Board()))
+            restored = AutoReader(profile=file)
+            board = chess.Board(); board.push_uci("e2e4")
+            found, _, uncertain = restored.read(render(board))
+            self.assertEqual(found, board.board_fen())
+            self.assertFalse(uncertain)
+            self.assertEqual(restored.last_method, "Learned pieces")
+
+    def test_reference_colour_and_selection_tolerance(self):
+        import numpy as np
+        source = Image.open(resource("reference_fixture.png")).convert("RGB").resize((640, 640))
+        expected = "rnb1kbnr/pppp1ppp/5q2/2P1p3/8/6P1/PP1PPP1P/RNBQKBNR"
+        bright = Image.fromarray(np.uint8(np.clip(np.asarray(source, dtype=np.int16)+5, 0, 255)))
+        shifted = source.transform(source.size, Image.Transform.AFFINE, (1, 0, -3, 0, 1, -2))
+        for image in (bright, shifted):
+            found, _, uncertain = ReferenceReader().read(image)
+            self.assertEqual(found, expected)
+            self.assertFalse(uncertain)
+
+    def test_screen_controller_owns_pieces_and_updates_after_moves(self):
+        import customtkinter as ctk
+        from controller import ChessLab
+        class DummyEngine:
+            def analyse(self, board, elo, strongest):
+                move = list(board.legal_moves)[0]
+                return dict(move=move.uci(), best=move.uci(), cp=0, best_cp=0, depth=1,
+                            elo=elo, strongest=strongest, fen=board.fen(), engine="Test")
+            def close(self): pass
+        class DummyOverlay:
+            def __init__(self): self.move = None
+            def hide(self, clear=False): self.move = None
+            def show(self, region, move, flipped, color, board, own, markers):
+                self.move = move
+                if move:
+                    self.assert_owner = board.piece_at(move.from_square).color == board.turn
+        root = ctk.CTk(); root.withdraw()
+        app = ChessLab(root)
+        app.engine = DummyEngine(); app.overlay = DummyOverlay()
+        app.region = (0, 0, 640, 640); app.reading = True
+        try:
+            self.assertFalse(hasattr(app, "tabs"))
+            def scan_twice(board):
+                app.consume_reading(board.board_fen(), 1., [])
+                app.consume_reading(board.board_fen(), 1., [])
+                # Drain the bounded worker result without mapping a window.
+                import time
+                deadline = time.monotonic()+2
+                while app.busy and time.monotonic()<deadline:
+                    app.poll_results(); time.sleep(.01)
+            board = chess.Board(); scan_twice(board)
+            self.assertTrue(app.overlay.assert_owner)
+            self.assertIsNotNone(app.overlay.move)
+            board.push_uci("e2e4"); scan_twice(board)
+            self.assertIsNotNone(app.overlay.move)
+            self.assertTrue(app.overlay.assert_owner)
+            self.assertEqual(app.turn_label.get(), "Black to move")
+            board.push_uci("e7e5"); scan_twice(board)
+            self.assertTrue(app.overlay.assert_owner)
+            # Uncertainty in an unchanged piece must not permanently stop play.
+            app.consume_reading(board.board_fen(), .45, ["d1"])
+            self.assertTrue(app.sync)
+            self.assertIsNotNone(app.overlay.move)
+            board.push_uci("g1f3"); board.push_uci("b8c6"); scan_twice(board)
+            self.assertEqual(app.board.fen(), board.fen())
+            self.assertTrue(app.overlay.assert_owner)
+            app.set_my_color("Black")
+            board.push_uci("f1c4"); scan_twice(board)
+            self.assertEqual(app.board.turn, chess.BLACK)
+            self.assertTrue(app.overlay.assert_owner)
+            # Matchmaking removes the board. Old game state and async results
+            # must not poison the next game, even if its opening is already moving.
+            old_generation, old_version = app.capture_generation, app.version
+            old_result = app.engine.analyse(app.board.copy(), 1000, True)
+            app.enter_board_search("Waiting for another game")
+            self.assertTrue(app.reading)
+            self.assertIsNone(app.board)
+            self.assertIsNone(app.suggestion)
+            self.assertIsNone(app.region)
+            self.assertGreater(app.capture_generation, old_generation)
+            self.assertGreater(app.version, old_version)
+            app.results.put((old_version,old_result,None))
+            app.vision_results.put((old_generation,None,None))
+            app.poll_results()
+            self.assertIsNone(app.board)
+            self.assertIsNone(app.suggestion)
+            new_board=chess.Board();new_board.push_san("d4");new_board.push_san("d5")
+            app.region=(30,30,670,670)
+            scan_twice(new_board)
+            self.assertEqual(app.board.fen(),new_board.fen())
+            self.assertEqual(app.board.castling_rights,new_board.castling_rights)
+            self.assertTrue(app.overlay.assert_owner)
+            self.assertIsNotNone(app.overlay.move)
+            new_board.push_san("c4");scan_twice(new_board)
+            self.assertEqual(app.board.fen(),new_board.fen())
+            self.assertIsNotNone(app.overlay.move)
+            # A same-location colour flip without a long menu pause also resets.
+            from core import rotate_placement
+            app.locked_orientation=False
+            app.consume_reading(rotate_placement(chess.Board().board_fen()),1.,[])
+            scan_twice(chess.Board())
+            self.assertTrue(app.locked_orientation)
+            self.assertEqual(app.board.fen(),chess.Board().fen())
+            self.assertIsNotNone(app.overlay.move)
+            # Restoring the panel must not silently pause screen watching.
+            from types import SimpleNamespace
+            app.root.state=lambda:"normal"
+            app.automatically_minimized=True
+            app.window_restored(SimpleNamespace(widget=root))
+            self.assertTrue(app.reading)
+            self.assertFalse(app.automatically_minimized)
+        finally:
+            app.close()
+    def test_reconcile_random_legal_play(self):
+        b = chess.Board()
+        rng = random.Random(25)
+        for _ in range(160):
+            if b.is_game_over():
+                b.reset()
+            move = rng.choice(list(b.legal_moves))
+            expected = b.copy(stack=True)
+            expected.push(move)
+            actual, found = reconcile(b, expected.board_fen())
+            self.assertEqual(actual.fen(), expected.fen())
+            self.assertEqual(found, move)
+            b = actual
+
+    def test_castling_en_passant_promotions(self):
+        for fen, uci in [
+            ("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1", "e1g1"),
+            ("4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1", "e5d6"),
+            ("4k3/P7/8/8/8/8/8/4K3 w - - 0 1", "a7a8n"),
+        ]:
+            b = chess.Board(fen)
+            next_b = b.copy()
+            next_b.push_uci(uci)
+            actual, move = reconcile(b, next_b.board_fen())
+            self.assertEqual(move.uci(), uci)
+            self.assertEqual(actual.fen(), next_b.fen())
+
+    def test_dont_guess_missed_moves(self):
+        b = chess.Board()
+        next_b = b.copy()
+        next_b.push_san("e4")
+        next_b.push_san("e5")
+        with self.assertRaises(ValueError):
+            reconcile(b, next_b.board_fen())
+
+    def test_starting_board_recognition_both_orientations(self):
+        for flip in (False, True):
+            r = VisionReader()
+            r.learn(render(chess.Board(), flipped=flip), flip)
+            found, confidence, uncertain = r.read(render(chess.Board(), flipped=flip))
+            self.assertEqual(found, chess.Board().board_fen())
+            self.assertFalse(uncertain)
+
+    def test_recognition_moved_pieces_and_highlights(self):
+        rng = random.Random(27)
+        for flip in (False, True):
+            r = VisionReader()
+            b = chess.Board()
+            r.learn(render(b, flipped=flip), flip)
+            for _ in range(36):
+                if b.is_game_over():
+                    break
+                move = rng.choice(list(b.legal_moves))
+                b.push(move)
+                img = render(b, size=640, flipped=flip, highlight=(move.from_square, move.to_square))
+                found, confidence, uncertain = r.read(img)
+                self.assertEqual(found, b.board_fen(), f"After {move}: {uncertain}")
+                self.assertFalse(uncertain, f"Uncertain: {uncertain}")
+
+    def test_user_reference_picture_background(self):
+        expected = "rnb1kbnr/pppp1ppp/5q2/2P1p3/8/6P1/PP1PPP1P/RNBQKBNR"
+        image = Image.open(resource("reference_fixture.png")).convert("RGB")
+        for flip in (False, True):
+            r = ReferenceReader(flipped=flip)
+            for size in (435, 640, 871):
+                resized = image.resize((size, size), Image.Resampling.LANCZOS)
+                if flip:
+                    resized = resized.transpose(Image.Transpose.ROTATE_180)
+                    # A board flip changes square order, never the orientation
+                    # of each piece. Flip each tile back upright for the test.
+                    upright = Image.new("RGB", (size, size))
+                    for row in range(8):
+                        for col in range(8):
+                            box = (round(col*size/8), round(row*size/8), round((col+1)*size/8), round((row+1)*size/8))
+                            upright.paste(resized.crop(box).transpose(Image.Transpose.ROTATE_180), box[:2])
+                    resized = upright
+                found, confidence, uncertain = r.read(resized)
+                self.assertEqual(found, expected, f"size={size}, flipped={flip}, uncertain={uncertain}")
+                self.assertFalse(uncertain)
+
+    def test_import_grid_alignment(self):
+        image = Image.open(resource("reference_fixture.png")).convert("RGB")
+        cropped = image.crop((0, 5, 869, 867))
+        found, _, uncertain = ReferenceReader().read(fit_image_board(cropped))
+        self.assertEqual(found, "rnb1kbnr/pppp1ppp/5q2/2P1p3/8/6P1/PP1PPP1P/RNBQKBNR")
+        self.assertFalse(uncertain)
+
+    def test_strongest_finds_mate_and_low_strength_stays_legal(self):
+        e = Engine()
+        try:
+            b = chess.Board("7k/5Q2/6K1/8/8/8/8/8 w - - 0 1")
+            result = e.analyse(b, 1000, True)
+            b.push_uci(result["move"])
+            self.assertTrue(b.is_checkmate())
+            for elo in (100, 1000):
+                b = chess.Board()
+                result = e.analyse(b, elo, False)
+                self.assertIn(chess.Move.from_uci(result["move"]), b.legal_moves)
+                self.assertEqual(result["elo"], elo)
+            self.assertIsNone(e.analyse(chess.Board("7k/5Q2/6K1/8/8/8/8/8 b - - 0 1")))
+        finally:
+            e.close()
+
+
+def run_to_file(filename):
+    import io
+    buffer = io.StringIO()
+    result = unittest.TextTestRunner(stream=buffer, verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(Checks))
+    Path(filename).write_text(json.dumps({"passed": result.wasSuccessful(), "tests": result.testsRun,
+                                         "details": buffer.getvalue()}, indent=2), encoding="utf-8")
+    return 0 if result.wasSuccessful() else 1
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
