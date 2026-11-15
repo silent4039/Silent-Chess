@@ -1,45 +1,56 @@
 # Silent Chess
 
-Private repository for Silent Chess 1.1, a Windows desktop chess-analysis research app.
+Silent Chess 1.4 is a Windows desktop app that finds a supported visible 2D
+chessboard, follows moves, and draws suggested moves on that board.
+This repository and its release downloads are private.
 
-## Download
+## Download and share
 
-Open this repository's **Releases** page and download the Windows executable.
-The corresponding source archive is attached to the same release.
-Access to this private repository is required to view or download releases.
+Download [SilentChess.exe from the latest release](https://github.com/silent4039/Silent-Chess/releases/latest/download/SilentChess.exe).
+The matching source archive and SHA-256 checksums are attached to the same release.
+Friends need access to this private repository before a shared link will work.
+Add them as collaborators in the repository settings; sharing the link alone
+does not grant access.
 
-## Run
+## Controls
 
-Open the executable and keep a supported complete 2D chessboard visible.
-The app finds the board and follows moves automatically. There is no Setup or
-embedded Board tab. Pause and Resume control screen watching.
-When joining midgame, use Turn to establish whose move it is.
+- **F2** shows or hides the controls globally; watching continues while hidden.
+- The knight tray icon reopens the controls and provides Pause / Resume and Quit.
+- Closing the panel hides it to the tray. Use **Quit Silent Chess** to exit.
+- **Show on screen share** starts off. The controls and arrows use Windows capture
+  exclusion where the recorder supports it. This does not cover every capture method.
+- Watching starts automatically. There is no Setup page or embedded Board tab.
 
-Version 1.1 fixes tracking across matchmaking, new games and board rotations.
-See [application details](docs/APP_DETAILS.md) for controls, speed modes,
-recognition limits, estimated move grades and Windows capture-visibility limits.
+Exit older copies before opening the latest executable. When joining midgame,
+use Turn to establish whose move it is. Estimated move grades and simulated Elo
+are app heuristics, not official platform ratings or grades.
+
+See [application details](docs/APP_DETAILS.md) for recognition limits, speed modes,
+capture support, and game-switch recovery. This release is for Windows only.
 
 ## Build
 
-Windows, Python 3.13:
+Windows with Python 3.13:
 
     python -m pip install -r requirements.txt
     python selftest.py
     python build.py
 
-The build downloads a checksum-verified official Stockfish release if necessary.
-Generated binaries and build directories are ignored by Git. The executable is
-published as a Release asset rather than committed to this repository.
+The build downloads a checksum-verified official Stockfish release if needed.
+Generated executables and build directories are ignored by Git; binaries are
+distributed as release assets.
 
 ## Validation
 
-20 automated checks pass, including between-game state resets, stale-result
-rejection, flipped-board reacquisition and opening recovery. The most recent
-live lifecycle test was stopped before completing its second-game verification.
+The packaged v1.4 executable passed two native capture checks covering startup,
+reopening, visibility toggles, and reader fallback. Board tracking and tray
+regression checks also passed. Full checks include F2 registration; close other
+copies before running them so the shortcut is available. See application details
+for the limits of the earlier live board tests.
 
 ## License
 
 Original code is GPL-3.0-or-later. See [LICENSE.txt](LICENSE.txt) and
 [THIRD_PARTY.md](THIRD_PARTY.md). Corresponding dependency sources and notices are
 included under third_party and licenses. Keep the matching source and notices
-available alongside binary downloads.
+available alongside executable downloads.

@@ -16,17 +16,20 @@ def main():
     ctk.set_appearance_mode("dark")
     ctk.set_default_color_theme("green")
     root = ctk.CTk()
+    root.withdraw()
     def on_error(exc, value, tb):
         messagebox.showerror("Silent Chess", "".join(traceback.format_exception_only(exc, value)), parent=root)
     root.report_callback_exception = on_error
     app = ChessLab(root)
+    app.enable_tray()
+    app.enable_shortcuts()
     app.pool.submit(app.engine.start)
     app.vision_pool.submit(opening_positions)
     root.mainloop()
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "--self-test":
+    if len(sys.argv) in (3, 4) and sys.argv[1] == "--self-test":
         from selftest import run_to_file
-        sys.exit(run_to_file(sys.argv[2]))
+        sys.exit(run_to_file(sys.argv[2], sys.argv[3] if len(sys.argv) == 4 else None))
     else:
         main()

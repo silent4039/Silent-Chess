@@ -25,6 +25,7 @@ def main():
     command = [sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", mode,
                "--windowed", "--name", "SilentChess", "--icon", str(HERE / "icon.ico"),
                "--hidden-import", "PIL._tkinter_finder", "--collect-data", "customtkinter",
+               "--hidden-import", "pystray._win32",
                "--add-binary", f"{engine};."]
     for name in ("reference_pieces.npz", "reference_fixture.png", "icon.ico", "icon.png", "logo.svg", "LICENSE.txt", "THIRD_PARTY.md"):
         command.extend(["--add-data", f"{HERE / name};."])

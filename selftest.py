@@ -34,6 +34,247 @@ def render(board, size=640, flipped=False, highlight=()):
 
 
 class Checks(unittest.TestCase):
+    @unittest.skipUnless(__import__("sys").platform == "win32", "Windows capture integration")
+    def test_capture_exclusion_defaults_and_reopening(self):
+        import ctypes
+        from ctypes import wintypes
+        from types import SimpleNamespace
+        import customtkinter as ctk
+        from controller import ChessLab
+        user=ctypes.windll.user32
+        user.GetAncestor.argtypes=[wintypes.HWND,wintypes.UINT]
+        user.GetAncestor.restype=wintypes.HWND
+        user.GetWindowDisplayAffinity.argtypes=[wintypes.HWND,ctypes.POINTER(wintypes.DWORD)]
+        user.GetWindowDisplayAffinity.restype=wintypes.BOOL
+        def affinity(window):
+            value=wintypes.DWORD()
+            self.assertTrue(user.GetWindowDisplayAffinity(user.GetAncestor(window.winfo_id(),2),ctypes.byref(value)))
+            return value.value
+        root=ctk.CTk();root.withdraw()
+        app=ChessLab(root)
+        app.stop_read()
+        try:
+            self.assertFalse(app.capture_visible.get())
+            self.assertFalse(app.overlay.capture_visible)
+            self.assertEqual(affinity(root),0x11)
+            # Render only outside the virtual desktop: no panel or arrow is
+            # placed over the user's game, and no global shortcut is registered.
+            x=user.GetSystemMetrics(76)-2000
+            y=user.GetSystemMetrics(77)-2000
+            region=(x,y,x+160,y+160)
+            move=chess.Move.from_uci("e2e4")
+            app.overlay.show(region,move,False)
+            self.assertEqual(affinity(app.overlay.win),0x11)
+            app.overlay.hide()
+            app.overlay.show(region,move,False)
+            self.assertEqual(affinity(app.overlay.win),0x11)
+            self.assertIs(app.overlay.affinity_applied,False)
+            # Simulate Tk resetting a native wrapper; restoration must reapply.
+            from overlay import set_capture_visibility
+            self.assertTrue(set_capture_visibility(root,True))
+            app.window_restored(SimpleNamespace(widget=root))
+            self.assertEqual(affinity(root),0x11)
+            root.deiconify=lambda:None
+            root.lift=lambda:None
+            self.assertTrue(set_capture_visibility(root,True))
+            app.show_window()
+            self.assertEqual(affinity(root),0x11)
+            app.capture_visible.set(True)
+            app.capture_visibility_changed()
+            self.assertEqual(affinity(root),0)
+            self.assertEqual(affinity(app.overlay.win),0)
+            app.capture_visible.set(False)
+            app.capture_visibility_changed()
+            self.assertEqual(affinity(root),0x11)
+            self.assertEqual(affinity(app.overlay.win),0x11)
+            self.assertFalse(app.reading)
+        finally:
+            app.close()
+
+    def test_capture_failure_keeps_the_reader_clear_of_its_own_arrow(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import customtkinter as ctk
+        from controller import ChessLab
+        root=ctk.CTk();root.withdraw()
+        app=ChessLab(root)
+        hidden=[]
+        try:
+            with patch("controller.set_capture_visibility",return_value=False):
+                app.capture_visibility_changed()
+                self.assertIn("could not apply",app.capture_status.get())
+            app.overlay=SimpleNamespace(visible=True,affinity_applied=None,
+                hide=lambda **kw:hidden.append(True))
+            app.reading=True
+            app.vision_busy=False
+            app.scan_tick()
+            self.assertTrue(hidden,"An unexcluded arrow would be read as a board piece")
+        finally:
+            app.close()
+
+    @unittest.skipUnless(__import__("sys").platform == "win32", "Windows F2 integration")
+    def test_global_f2_messages_show_hide_without_pausing(self):
+        import ctypes
+        from ctypes import wintypes
+        import threading
+        import time
+        from types import SimpleNamespace
+        import customtkinter as ctk
+        from controller import ChessLab
+        from global_hotkey import HOTKEY_ID, WM_HOTKEY, VK_F2
+        root=ctk.CTk();root.withdraw()
+        app=ChessLab(root)
+        state=["withdrawn"]
+        actions=[]
+        ui_thread=threading.get_ident()
+        def change(value):
+            state[0]=value
+            actions.append(threading.get_ident())
+        # Keep the actual test panel withdrawn while exercising its controller.
+        root.state=lambda:state[0]
+        root.deiconify=lambda:change("normal")
+        root.withdraw=lambda:change("withdrawn")
+        root.lift=lambda:None
+        app.tray_enabled=True
+        app.tray=SimpleNamespace(stopped=threading.Event(),stop=lambda:None,set_watching=lambda value:None)
+        try:
+            app.enable_shortcuts()
+            self.assertTrue(app.hotkey.ready.wait(3))
+            self.assertTrue(app.hotkey.registered,app.hotkey.error)
+            user=ctypes.WinDLL("user32",use_last_error=True)
+            user.PostThreadMessageW.argtypes=[wintypes.DWORD,wintypes.UINT,wintypes.WPARAM,wintypes.LPARAM]
+            user.PostThreadMessageW.restype=wintypes.BOOL
+            for expected in ("normal","withdrawn","normal"):
+                # Deliver a notification to our own registered hotkey loop.
+                # No keystrokes are sent to the user's foreground application.
+                self.assertTrue(user.PostThreadMessageW(app.hotkey.thread_id,WM_HOTKEY,HOTKEY_ID,VK_F2<<16))
+                deadline=time.monotonic()+2
+                while app.hotkey.commands.empty() and time.monotonic()<deadline:
+                    time.sleep(.005)
+                self.assertFalse(app.hotkey.commands.empty())
+                app.drain_shortcuts()
+                self.assertEqual(state[0],expected)
+                self.assertTrue(app.reading)
+                self.assertEqual(actions[-1],ui_thread)
+            self.assertGreater(app.overlap_grace_until,time.perf_counter())
+        finally:
+            app.close()
+        self.assertFalse(app.hotkey.thread.is_alive())
+        self.assertFalse(app.hotkey.registered)
+
+    @unittest.skipUnless(__import__("sys").platform == "win32", "Windows F2 integration")
+    def test_global_f2_conflict_and_release(self):
+        from global_hotkey import GlobalHotkey
+        primary=GlobalHotkey();other=GlobalHotkey();replacement=GlobalHotkey()
+        try:
+            primary.start()
+            self.assertTrue(primary.ready.wait(3))
+            self.assertTrue(primary.registered,primary.error)
+            other.start()
+            self.assertTrue(other.ready.wait(3))
+            self.assertFalse(other.registered)
+            self.assertIsNotNone(other.error)
+            self.assertTrue(primary.registered)
+            primary.stop()
+            self.assertFalse(primary.thread.is_alive())
+            replacement.start()
+            self.assertTrue(replacement.ready.wait(3))
+            self.assertTrue(replacement.registered,replacement.error)
+        finally:
+            primary.stop();other.stop();replacement.stop()
+
+    def test_windows_tray_hide_reopen_pause_and_quit(self):
+        """Register a real tray icon; exercise controls without mapping a panel."""
+        import sys
+        if sys.platform != "win32":
+            self.skipTest("Windows notification-area integration")
+        import ctypes
+        from ctypes import wintypes
+        import threading
+        import time
+        import customtkinter as ctk
+        from controller import ChessLab
+        from desktop_tray import DesktopTray
+        root=ctk.CTk();root.withdraw()
+        app=ChessLab(root)
+        tray=DesktopTray();app.tray=tray
+        shown=[]
+        # A real WM toolwindow is used, but no test panel steals screen space.
+        root.deiconify=lambda:shown.append(threading.get_ident())
+        root.lift=lambda:None
+        ui_thread=threading.get_ident()
+        try:
+            tray.start()
+            self.assertTrue(tray.ready.wait(5),tray.error)
+            self.assertTrue(tray.icon.visible)
+            app.tray_deadline=time.perf_counter()+5
+            app.poll_tray()
+            self.assertTrue(app.tray_enabled)
+            self.assertTrue(root.wm_attributes("-toolwindow"))
+            u=ctypes.windll.user32
+            u.GetAncestor.argtypes=[wintypes.HWND,wintypes.UINT]
+            u.GetAncestor.restype=wintypes.HWND
+            u.GetWindowLongPtrW.argtypes=[wintypes.HWND,ctypes.c_int]
+            u.GetWindowLongPtrW.restype=ctypes.c_ssize_t
+            style=u.GetWindowLongPtrW(u.GetAncestor(root.winfo_id(),2),-20)
+            self.assertTrue(style & 0x80,"WS_EX_TOOLWINDOW was not set")
+            self.assertFalse(style & 0x40000,"WS_EX_APPWINDOW forces a taskbar button")
+            # Menu callbacks execute on the tray thread; only queued commands
+            # may change Tk or start/stop the watcher.
+            def select(index):
+                worker=threading.Thread(target=lambda:tuple(tray.icon.menu)[index](tray.icon))
+                worker.start();worker.join(2)
+                self.assertFalse(worker.is_alive())
+                app.poll_tray()
+            select(1)
+            self.assertEqual(root.state(),"withdrawn")
+            self.assertTrue(app.reading)
+            select(0)
+            self.assertEqual(shown[-1],ui_thread)
+            self.assertTrue(app.reading)
+            select(2)
+            self.assertFalse(app.reading)
+            self.assertFalse(tray.watching)
+            self.assertEqual(tuple(tray.icon.menu)[2].text,"Resume watching")
+            select(2)
+            self.assertTrue(app.reading)
+            self.assertTrue(tray.watching)
+            self.assertGreater(app.overlap_grace_until,time.perf_counter())
+            select(4)
+            self.assertTrue(app.closed)
+            tray.thread.join(3)
+            self.assertFalse(tray.thread.is_alive(),"Quit left the tray thread running")
+            self.assertFalse(tray.icon.visible)
+        finally:
+            if not app.closed:
+                app.close()
+
+    def test_tray_failure_restores_an_accessible_window(self):
+        import sys
+        if sys.platform != "win32":
+            self.skipTest("Windows taskbar integration")
+        import customtkinter as ctk
+        from types import SimpleNamespace
+        from controller import ChessLab
+        root=ctk.CTk();root.withdraw()
+        app=ChessLab(root)
+        shown=[];stopped=[]
+        root.deiconify=lambda:shown.append(True)
+        app.tray=SimpleNamespace(error="Simulated shell failure",
+            stop=lambda:stopped.append(True),set_watching=lambda value:None)
+        try:
+            root.wm_attributes("-toolwindow",True)
+            app.tray_enabled=True
+            app.poll_tray()
+            self.assertFalse(app.tray_enabled)
+            self.assertFalse(root.wm_attributes("-toolwindow"))
+            self.assertTrue(shown)
+            self.assertTrue(stopped)
+            self.assertEqual(app.hide_btn.cget("state"),"disabled")
+            self.assertTrue(app.reading)
+        finally:
+            app.close()
+
     def test_reacquire_flipped_new_game_using_last_board_location(self):
         from detector import find_board
         with tempfile.TemporaryDirectory() as d:
@@ -194,6 +435,7 @@ class Checks(unittest.TestCase):
         class DummyOverlay:
             def __init__(self): self.move = None
             def hide(self, clear=False): self.move = None
+            def share_visibility_changed(self, visible): return True
             def show(self, region, move, flipped, color, board, own, markers):
                 self.move = move
                 if move:
@@ -379,10 +621,13 @@ class Checks(unittest.TestCase):
             e.close()
 
 
-def run_to_file(filename):
+def run_to_file(filename, pattern=None):
     import io
     buffer = io.StringIO()
-    result = unittest.TextTestRunner(stream=buffer, verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(Checks))
+    loader=unittest.TestLoader()
+    if pattern:
+        loader.testNamePatterns=[pattern]
+    result = unittest.TextTestRunner(stream=buffer, verbosity=2).run(loader.loadTestsFromTestCase(Checks))
     Path(filename).write_text(json.dumps({"passed": result.wasSuccessful(), "tests": result.testsRun,
                                          "details": buffer.getvalue()}, indent=2), encoding="utf-8")
     return 0 if result.wasSuccessful() else 1

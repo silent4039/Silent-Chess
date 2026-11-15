@@ -4,3 +4,5 @@ numpy==2.5.4
 customtkinter==6.0.0
 darkdetect==0.8.0
 pyinstaller==6.22.3
+pystray==0.19.5
+six==1.17.0

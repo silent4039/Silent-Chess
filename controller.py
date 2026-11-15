@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import queue
+import sys
 import threading
 import ctypes
 import time
@@ -22,7 +23,7 @@ from screen_capture import RegionCapture
 class ChessLab:
     def __init__(self, root):
         self.root = root
-        root.title("Silent Chess 1.1")
+        root.title("Silent Chess 1.4")
         height = min(735, root.winfo_screenheight()-85)
         root.geometry(f"410x{height}+{max(0, root.winfo_screenwidth()-440)}+40")
         root.minsize(390, min(650, height))
@@ -32,6 +33,9 @@ class ChessLab:
         self.board = None
         self.region = None
         self.reading = self.sync = self.closed = False
+        self.tray = None
+        self.tray_enabled = False
+        self.hotkey = None
         self.needs_alignment = False
         self.locked_orientation = None
         self.pending, self.stable = None, 0
@@ -55,8 +59,8 @@ class ChessLab:
         self.elo_label = tk.StringVar(value="1000")
         self.strongest = tk.BooleanVar(value=True)
         self.speed_mode = tk.StringVar(value="Bullet")
-        self.capture_visible = tk.BooleanVar(value=True)
-        self.capture_status = tk.StringVar(value="Visible in supported captures")
+        self.capture_visible = tk.BooleanVar(value=False)
+        self.capture_status = tk.StringVar(value="Applying Windows capture exclusion…")
         self.quality_label = tk.StringVar(value="—  Waiting")
         self.response_label = tk.StringVar(value="Waiting for a board")
         self.my_color = tk.StringVar(value="White")
@@ -76,6 +80,7 @@ class ChessLab:
         self.eval_label = tk.StringVar(value="—")
         self.depth_label = tk.StringVar(value="—")
         self.read_quality = tk.StringVar(value="Paused")
+        self.shortcut_status = tk.StringVar(value="F2 · Show / hide controls")
         self.reader = AutoReader()
         self.engine = Engine()
         self.overlay = ScreenArrow(root)
@@ -87,9 +92,116 @@ class ChessLab:
         from interface import build_ui
         build_ui(self)
         root.bind("<Map>", self.window_restored, add="+")
+        self.capture_visibility_changed()
         self.start_read()
         root.after(70, self.poll_results)
         root.after(200, self.scan_tick)
+
+    def enable_tray(self):
+        """Keep the taskbar button until a working tray icon can reopen us."""
+        if sys.platform != "win32":
+            self.root.deiconify()
+            return
+        try:
+            from desktop_tray import DesktopTray
+            self.tray = DesktopTray()
+            self.tray.set_watching(self.reading)
+            self.tray.start()
+            self.tray_deadline = time.perf_counter()+5.
+            self.root.after(50, self.poll_tray)
+        except Exception as exc:
+            self.restore_taskbar(str(exc))
+
+    def restore_taskbar(self, reason):
+        """A tray failure must never leave the app inaccessible."""
+        self.tray_enabled = False
+        self.root.wm_attributes("-toolwindow", False)
+        self.root.protocol("WM_DELETE_WINDOW", self.close)
+        self.hide_btn.configure(state="disabled")
+        self.capture_visibility_changed()
+        self.root.deiconify()
+        self.status.set("Tray unavailable. The taskbar button is enabled.")
+        self.log("tray_unavailable", reason=reason)
+        if self.tray:
+            self.tray.stop()
+
+    def poll_tray(self):
+        if self.closed:
+            return
+        tray = self.tray
+        if tray.error or tray.stopped.is_set():
+            self.restore_taskbar(tray.error or "Tray service stopped")
+            return
+        if not self.tray_enabled:
+            if tray.ready.is_set():
+                self.root.wm_attributes("-toolwindow", True)
+                self.tray_enabled = True
+                self.root.protocol("WM_DELETE_WINDOW", self.hide_window)
+                self.hide_btn.configure(state="normal")
+                self.capture_visibility_changed()
+                self.root.deiconify()
+                self.log("tray_ready")
+            elif time.perf_counter() > self.tray_deadline:
+                self.restore_taskbar("Tray startup timed out")
+                return
+        try:
+            while True:
+                command = tray.commands.get_nowait()
+                if command == "show":
+                    self.show_window()
+                elif command == "hide":
+                    self.hide_window()
+                elif command == "toggle":
+                    self.toggle_read()
+                elif command == "quit":
+                    self.close()
+                    return
+        except queue.Empty:
+            pass
+        self.root.after(80, self.poll_tray)
+
+    def show_window(self):
+        self.overlap_grace_until = time.perf_counter()+3.
+        self.capture_visibility_changed()
+        self.root.deiconify()
+        self.root.lift()
+
+    def toggle_window(self):
+        if self.root.state() in ("withdrawn", "iconic"):
+            self.show_window()
+        else:
+            self.hide_window()
+
+    def enable_shortcuts(self):
+        if sys.platform != "win32":
+            self.root.bind("<F2>", lambda event: self.toggle_window())
+            self.shortcut_status.set("F2 · Show / hide controls while focused")
+            return
+        try:
+            from global_hotkey import GlobalHotkey
+            self.hotkey = GlobalHotkey()
+            self.hotkey.start()
+        except Exception as exc:
+            self.shortcut_status.set("F2 unavailable · use the tray icon")
+            self.log("hotkey_unavailable", reason=str(exc))
+
+    def drain_shortcuts(self):
+        if self.hotkey is None:
+            return
+        if self.hotkey.error:
+            self.shortcut_status.set(self.hotkey.error)
+        try:
+            while True:
+                if self.hotkey.commands.get_nowait() == "toggle_window":
+                    self.toggle_window()
+        except queue.Empty:
+            pass
+
+    def hide_window(self):
+        if self.tray_enabled and self.tray and not self.tray.stopped.is_set():
+            self.root.withdraw()
+        else:
+            self.root.iconify()
 
     def log(self, event, **fields):
         self.events.append({"time_utc": datetime.now(timezone.utc).isoformat(), "event": event, **fields})
@@ -211,6 +323,7 @@ class ChessLab:
         if self.closed:
             return
         try:
+            self.drain_shortcuts()
             self._drain_results()
         except Exception as exc:
             if not self.closed:
@@ -310,8 +423,10 @@ class ChessLab:
         self.read_quality.set("Reading")
         self.status.set("Watching your screen. The board is found automatically.")
         self.log("reader_start", color=self.my_color.get())
+        if self.tray:
+            self.tray.set_watching(True)
         if self.auto_minimize.get():
-            self.root.iconify()
+            self.hide_window()
 
     def toggle_read(self):
         self.stop_read() if self.reading else self.start_read()
@@ -325,6 +440,8 @@ class ChessLab:
         self.status.set("Paused · screen watching is off")
         if hasattr(self, "read_btn"):
             self.read_btn.configure(text="Resume")
+        if self.tray:
+            self.tray.set_watching(False)
 
     def overlaps_board(self):
         if not self.region or self.root.state() != "normal":
@@ -450,7 +567,7 @@ class ChessLab:
             return
         try:
             if self.reading and not self.vision_busy:
-                if self.capture_visible.get():
+                if self.capture_visible.get() or getattr(self.overlay, "affinity_applied", None) is not False:
                     was_visible = self.overlay.visible
                     self.overlay.hide()
                     self.root.update_idletasks()
@@ -475,7 +592,7 @@ class ChessLab:
                         self.root.after(180, self.scan_capture)
                         return
                     self.automatically_minimized = True
-                    self.root.iconify()
+                    self.hide_window()
                     self.root.after(180, self.scan_capture)
                     return
                 searching = self.region is None
@@ -560,7 +677,10 @@ class ChessLab:
         self.log("board_lost", session=self.session_id)
 
     def window_restored(self, event):
-        if event.widget == self.root and self.automatically_minimized and self.root.state()=="normal":
+        if event.widget != self.root:
+            return
+        self.capture_visibility_changed()
+        if self.automatically_minimized and self.root.state()=="normal":
             self.automatically_minimized = False
             self.overlap_grace_until = time.perf_counter()+3.
             self.status.set("Watching continues. Move the panel aside or press Pause.")
@@ -595,14 +715,27 @@ class ChessLab:
                 messagebox.showerror("Export failed", str(exc), parent=self.root)
 
     def close(self):
+        if self.closed:
+            return
         self.closed = True
         self.stop_read()
+        if self.hotkey:
+            self.hotkey.stop()
+        if self.tray:
+            self.tray.stop()
         self.pool.shutdown(wait=False, cancel_futures=True)
         self.vision_pool.shutdown(wait=False, cancel_futures=True)
         self.capture.close()
         threading.Thread(target=self.engine.close, daemon=False).start()
+        # Cancel timers before destroying Tcl commands, including tray polling.
+        for callback in self.root.tk.splitlist(self.root.tk.call("after", "info")):
+            try:
+                self.root.after_cancel(callback)
+            except tk.TclError:
+                pass
         self.root.destroy()
         self.read_btn = self.scale = None
+        self.hide_btn = None
         self.quality_chip = self.logo = None
         # Release Tcl variables on the UI thread, even if Python later collects
         # a completed worker task from another thread.

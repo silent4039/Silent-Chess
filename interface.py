@@ -84,8 +84,16 @@ def build_ui(app):
         command=app.capture_visibility_changed,progress_color=ACCENT,text_color=TEXT,
         font=("Segoe UI",11),switch_width=31,switch_height=17).pack(anchor="w",padx=12,pady=(11,3))
     label(share,textvariable=app.capture_status,size=9,color=MUTED,wraplength=310,justify="left").pack(fill="x",padx=12,pady=(0,10))
-    app.read_btn=ctk.CTkButton(outer,text="Pause",command=app.toggle_read,height=35,corner_radius=8,
+    controls=ctk.CTkFrame(outer,fg_color="transparent")
+    controls.pack(fill="x",pady=(10,0))
+    controls.grid_columnconfigure(0,weight=1)
+    app.read_btn=ctk.CTkButton(controls,text="Pause",command=app.toggle_read,height=35,corner_radius=8,
         fg_color=ACCENT,hover_color="#9be8d5",text_color="#10241f",font=("Segoe UI",12,"bold"))
-    app.read_btn.pack(fill="x",pady=(10,0))
+    app.read_btn.grid(row=0,column=0,sticky="ew",padx=(0,8))
+    app.hide_btn=ctk.CTkButton(controls,text="Hide to tray",command=app.hide_window,height=35,width=112,
+        corner_radius=8,fg_color=EDGE,hover_color="#414954",font=("Segoe UI",11),state="disabled")
+    app.hide_btn.grid(row=0,column=1)
+    label(outer,textvariable=app.shortcut_status,size=10,color=ACCENT).pack(fill="x",pady=(6,0))
+    label(outer,"Tray icon: Show controls · Pause / Resume · Quit",size=9,color=MUTED).pack(fill="x",pady=(6,0))
     label(outer,textvariable=app.status,size=10,color=MUTED,wraplength=365,justify="left").pack(fill="x",pady=(9,0))
     root.bind("<Control-e>",lambda _:app.export_log())

@@ -90,7 +90,7 @@ class ScreenArrow:
         self.target = None
         self.timer = None
         self.quality = "Best"
-        self.capture_visible = True
+        self.capture_visible = False
         self.affinity_applied = None
 
     def hide(self, clear=False):
@@ -144,13 +144,14 @@ class ScreenArrow:
                                     fill=grade_color, outline="")
                 self.cv.create_text(bx, by, text=symbol, fill="#102027",
                                     font=("Segoe UI", max(10,round(cell*.16)),"bold"))
+        # Apply before the first visible frame, and again if Tk remaps its HWND.
+        self.affinity_applied = self.capture_visible if set_capture_visibility(self.win, self.capture_visible) else None
         self.win.deiconify()
         self.win.update_idletasks()
         native_position(self.win, x1, y1, w, h, click_through=True)
         # Reapply after mapping: Tk can change its native wrapper while a
         # window is withdrawn between captures or games.
-        if set_capture_visibility(self.win, self.capture_visible):
-            self.affinity_applied = self.capture_visible
+        self.affinity_applied = self.capture_visible if set_capture_visibility(self.win, self.capture_visible) else None
         self.visible = True
         if self.timer is None:
             self.animate()
@@ -159,7 +160,7 @@ class ScreenArrow:
         self.capture_visible = bool(visible)
         if self.win:
             okay = set_capture_visibility(self.win, self.capture_visible)
-            if okay: self.affinity_applied = self.capture_visible
+            self.affinity_applied = self.capture_visible if okay else None
             return okay
         return True
 

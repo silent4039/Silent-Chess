@@ -1,4 +1,4 @@
-# Silent Chess 1.1
+# Silent Chess 1.4
 
 A compact black Windows desktop app that finds a visible chessboard on your
 screen, follows the game and draws suggested moves on that board. It has a new
@@ -7,11 +7,26 @@ switch. There is no Board tab, Setup page or manual region-selection button.
 
 ## Run
 
-Open the updated SilentChess-fixed.exe and keep the complete game board visible. Watching starts
+Open the updated SilentChess-capture.exe and keep the complete game board visible. Watching starts
 automatically. Green arrows represent White; purple arrows represent Black.
 Pause stops capture; Resume starts watching again. If the control window covers
 the detected board it minimises itself. Restoring it keeps watching enabled and
 gives you three seconds to move the panel aside or press Pause.
+
+## Windows tray controls
+
+Press **F2** anywhere in Windows to show or hide the controls. Hiding the controls
+keeps board watching and arrows running. Holding F2 does not repeatedly toggle.
+The shortcut is released when you quit. If another app already owns F2, the
+controls show "F2 unavailable" and the tray menu remains usable.
+
+Version 1.2 removes the main window from the Windows taskbar and Alt+Tab list.
+The knight icon stays in the notification area beside the clock (it may be
+inside the up-arrow overflow). Left-click it to reopen the controls. Right-click
+for Show controls, Hide controls, Pause / Resume watching, and Quit Silent Chess.
+The close button and Hide to tray hide the panel while watching continues.
+Use Quit Silent Chess in the tray menu to exit fully. If the tray cannot start,
+the app keeps its normal taskbar button and close-to-exit behaviour.
 
 Auto turn tracking works from a new game. When joining midgame, choose White or
 Black once in the Turn menu: a still picture alone does not reveal the turn.
@@ -77,10 +92,11 @@ move favourably. Shallow analysis can change both the recommendation and grade.
 
 ## Screen-share visibility
 
-**Show on screen share** is on by default. Turning it off applies Windows'
-WDA_EXCLUDEFROMCAPTURE setting to Silent Chess's own control window and overlay.
+**Show on screen share** is off every time the app starts. Version 1.4 applies
+Windows' WDA_EXCLUDEFROMCAPTURE setting automatically to Silent Chess's own
+control window and overlay before showing them, then reapplies it on reopening.
 It does not change the chess game's window. Turning it on restores normal
-capture visibility. The local Windows test successfully removed arrow pixels
+capture visibility for the current session. The earlier local Windows test successfully removed arrow pixels
 from a supported capture while the overlay remained displayed locally.
 
 This uses the documented Windows display-affinity API, supported for exclusion
@@ -121,6 +137,8 @@ On Windows with Python 3.13:
 The build downloads the exact official Stockfish 19 release if needed and checks
 its SHA-256. The result is dist/SilentChess.exe. The packaged program supports
 `SilentChess.exe --self-test result.json` for the automated checks.
+An optional final argument selects a test pattern, for example
+`SilentChess.exe --self-test capture.json "*capture*"`.
 
 The tests cover automatic board finding and relocation, automatic theme learning,
 changed-square caching, ownership and both-turn updates, quality heuristics,
@@ -129,7 +147,15 @@ it displays a local test board and checks visible arrow pixels through a move
 sequence, as well as capture exclusion. The separate live test JSON records the
 measurements. It tests a controlled local board, not every online theme or recorder.
 
-The game-switch fix passes 20 automated checks, including matchmaking state reset,
+Version 1.3 passes 24 automated checks, including native F2 message delivery,
+shortcut conflicts and release on quit, native tray registration,
+taskbar window styles, hide/reopen without pausing, pause/resume, clean quit,
+recovery after tray failure, matchmaking state reset,
 stale async-result rejection, flipped reacquisition and opening recovery. The
 new live lifecycle check was stopped with Escape after checkmate and the
 matchmaking gap; it did not complete the next-game visual verification.
+
+Version 1.4 adds two checks for the default native capture-exclusion flags on
+the controls and arrows, reopening and visibility toggles, and keeping arrows
+out of the board reader if Windows cannot apply exclusion. These check Windows'
+reported setting; they do not certify every screen-sharing application.

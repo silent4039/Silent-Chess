@@ -22,6 +22,11 @@ directory and the packaged program's resources.
   https://github.com/TomSchimansky/CustomTkinter
 - **darkdetect 0.8.0**, Alberto Sottile: BSD-3-Clause.
   https://github.com/albertosottile/darkdetect
+- **pystray 0.19.5**, Moses Palmér: LGPL-3.0-or-later.
+  Corresponding unmodified source is included under `third_party`.
+  https://github.com/moses-palmer/pystray
+- **six 1.17.0**, Benjamin Peterson: MIT.
+  https://github.com/benjaminp/six
 - **PyInstaller 6.22.3**, PyInstaller contributors: GPL-2.0-or-later with its
   bootloader distribution exception. https://pyinstaller.org/
 
