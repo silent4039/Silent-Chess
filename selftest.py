@@ -34,6 +34,144 @@ def render(board, size=640, flipped=False, highlight=()):
 
 
 class Checks(unittest.TestCase):
+    def test_small_boards_on_wide_cluttered_displays(self):
+        from detector import find_board
+        expected = "rnb1kbnr/pppp1ppp/5q2/2P1p3/8/6P1/PP1PPP1P/RNBQKBNR"
+        with tempfile.TemporaryDirectory() as d:
+            reader = AutoReader(profile=Path(d)/"pieces.npz")
+            for desktop, size, x, y in [((3840, 2160), 422, 735, 502),
+                                         ((5120, 1440), 370, 2681, 34)]:
+                with self.subTest(desktop=desktop):
+                    screen = Image.new("RGB", desktop, "#39383c")
+                    draw = ImageDraw.Draw(screen)
+                    for row in range(0, desktop[1], 33):
+                        draw.line((0, row, desktop[0], row), fill="#888990", width=2)
+                        draw.text((50, row+10), "Move history", fill="white")
+                    for col in range(0, desktop[0], 180):
+                        draw.line((col, 0, col, desktop[1]), fill="#8e9097")
+                    with Image.open(resource("reference_fixture.png")) as fixture:
+                        screen.paste(fixture.resize((size, size)), (x, y))
+                    origin = (-3000, -128)
+                    found = find_board(screen, reader, origin=origin, hint=(-2550, 0, -2110, 440))
+                    self.assertIsNotNone(found)
+                    self.assertEqual(found.reading[0], expected)
+                    left, top = x+origin[0], y+origin[1]
+                    wanted = (left, top, left+size, top+size)
+                    self.assertLessEqual(max(abs(a-b) for a, b in zip(found.box, wanted)), 2)
+
+    def test_fractional_flipped_board_and_queen_capture(self):
+        from detector import find_board
+        with tempfile.TemporaryDirectory() as d:
+            reader = AutoReader(profile=Path(d)/"pieces.npz")
+            screen = Image.new("RGB", (1920, 1080), "#30343b")
+            board = chess.Board()
+            def draw():
+                screen.paste(render(board, size=290, flipped=True), (272, 300))
+            draw()
+            found = find_board(screen, reader)
+            self.assertIsNotNone(found)
+            self.assertTrue(found.flipped)
+            for san in ("e4", "d5", "exd5", "Qxd5", "Nc3", "Qd8"):
+                board.push_san(san)
+                draw()
+                (placement, _, uncertain), *_ = recognize_frame(reader, screen.crop(found.box), locked=True)
+                self.assertEqual(placement, board.board_fen(), san)
+                self.assertFalse(uncertain, san)
+
+    def test_empty_grid_does_not_train_reader(self):
+        from detector import find_board
+        with tempfile.TemporaryDirectory() as d:
+            reader = AutoReader(profile=Path(d)/"pieces.npz")
+            self.assertIsNone(find_board(render(chess.Board.empty(), size=400), reader))
+            self.assertIsNone(reader.learned)
+            self.assertFalse(reader.profile.exists())
+
+    def test_changed_tiles_compare_with_last_classification(self):
+        from core import changed_tiles
+        from types import SimpleNamespace
+        reader = SimpleNamespace()
+        image = Image.new("RGB", (256, 256), "#101010")
+        self.assertTrue(changed_tiles(reader, image).all())
+        for i in range(1, 4):
+            ImageDraw.Draw(image).rectangle((0, 0, 7, 31), fill=(16+i,)*3)
+            indices = changed_tiles(reader, image).nonzero()[0].tolist()
+            self.assertEqual(indices, [0] if i == 2 else [])
+
+    def test_identical_frames_are_skipped_only_after_confirmation(self):
+        from screen_capture import RegionCapture
+        capture = RegionCapture()
+        pixels = bytes(16)
+        for _ in range(2):
+            self.assertIsNotNone(capture._decode(pixels, (2, 2), False))
+        self.assertIsNone(capture._decode(pixels, (2, 2), True))
+        changed = bytes([255])+pixels[1:]
+        self.assertEqual(capture._decode(changed, (2, 2), True).getpixel((0, 0)), (0, 0, 255))
+        capture.close()
+        self.assertIsNotNone(capture._decode(changed, (2, 2), True))
+
+    def test_midgame_auto_turn_can_correct_first_move(self):
+        import customtkinter as ctk
+        from controller import ChessLab
+        from unittest.mock import Mock
+        root = ctk.CTk()
+        root.withdraw()
+        app = ChessLab(root)
+        app.overlay = Mock()
+        app.dispatch_analysis = Mock()
+        app.region = (0, 0, 640, 640)
+        board = chess.Board("4k3/3p4/8/8/8/8/4P3/4K3 b - - 0 1")
+        def settle():
+            for _ in range(2):
+                app.consume_reading(board.board_fen(), 1., [])
+        try:
+            settle()
+            self.assertTrue(app.turn_uncertain)
+            self.assertIn("?", app.turn_label.get())
+            board.push_san("d5")
+            settle()
+            self.assertFalse(app.turn_uncertain)
+            self.assertEqual(app.board.fen(), board.fen())
+            self.assertEqual(app.turn_label.get(), "White to move")
+            self.assertEqual(app.preview.position, board.piece_map())
+            app.suggestion_side_changed("Black")
+            self.assertFalse(app.needs_analysis)
+            app.stop_read()
+            self.assertIsNone(app.preview.position)
+            self.assertEqual(app.eval_label.get(), "—")
+            app.rescan()
+            self.assertTrue(app.reading)
+            self.assertIsNone(app.region)
+            self.assertIsNone(app.hint_region)
+            self.assertIsNone(app.suggestion)
+            self.assertEqual(app.resume_board.fen(), board.fen())
+            app.region = (70, 55, 710, 695)
+            settle()
+            self.assertEqual(app.board.fen(), board.fen())
+            self.assertEqual(app.session_id, 1)
+        finally:
+            app.close()
+
+    def test_tracking_special_moves_and_capture_on_reply(self):
+        from core import opening_position
+        board = chess.Board()
+        for move in ("e4", "d5", "exd5"):
+            board.push_san(move)
+        self.assertEqual(opening_position(board.board_fen()).fen(), board.fen())
+        for fen, moves in [
+                ("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1", ["e1g1", "e8c8"]),
+                ("4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1", ["e5d6"]),
+                ("4k3/P7/8/8/8/8/8/4K3 w - - 0 1", ["a7a8n"]),
+                ("4k3/8/8/3p4/8/8/4P3/4K3 w - - 0 1", ["e2e4", "d5e4"])]:
+            start = chess.Board(fen)
+            target = start.copy()
+            for move in moves:
+                target.push_uci(move)
+            actual, recovered = track_position(start, target.board_fen())
+            self.assertEqual([move.uci() for move in recovered], moves)
+            self.assertEqual(actual.fen(), target.fen())
+            self.assertEqual(actual.move_stack, target.move_stack)
+            self.assertEqual(start.fen(), fen)
+
     @unittest.skipUnless(__import__("sys").platform == "win32", "Windows capture integration")
     def test_capture_exclusion_defaults_and_reopening(self):
         import ctypes

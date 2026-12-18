@@ -9,25 +9,22 @@ import threading
 import ctypes
 import time
 import tkinter as tk
-from tkinter import messagebox, filedialog, simpledialog
+from tkinter import messagebox, filedialog
 
 import chess
-from PIL import Image, ImageGrab
+from PIL import ImageGrab
 
 from core import AutoReader, Engine, GRADES, opening_position, rotate_placement, recognize_frame, resource, track_position
 from overlay import ScreenArrow, set_capture_visibility
 from detector import find_board
 from screen_capture import RegionCapture
+from interface import build_ui, configure_window
 
 
 class ChessLab:
     def __init__(self, root):
         self.root = root
-        root.title("Silent Chess 1.4")
-        height = min(735, root.winfo_screenheight()-85)
-        root.geometry(f"410x{height}+{max(0, root.winfo_screenwidth()-440)}+40")
-        root.minsize(390, min(650, height))
-        root.configure(fg_color="#0c0d10")
+        configure_window(root)
         root.iconbitmap(str(resource("icon.ico")))
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.board = None
@@ -44,12 +41,15 @@ class ChessLab:
         self.version = 0
         self.capture_generation = 0
         self.vision_busy = False
+        self.search_misses = 0
+        self.next_search_at = 0.
         self.scan_failures = 0
         self.automatically_minimized = False
         self.scan_fail_started = None
         self.pending_since = None
         self.position_since = None
         self.resume_board = None
+        self.turn_uncertain = False
         self.hint_region = None
         self.session_id = 0
         self.seed_source = None
@@ -61,22 +61,24 @@ class ChessLab:
         self.speed_mode = tk.StringVar(value="Bullet")
         self.capture_visible = tk.BooleanVar(value=False)
         self.capture_status = tk.StringVar(value="Applying Windows capture exclusion…")
-        self.quality_label = tk.StringVar(value="—  Waiting")
-        self.response_label = tk.StringVar(value="Waiting for a board")
+        self.quality_label = tk.StringVar(value="")
+        self.search_label = tk.StringVar(value="—")
+        self.response_label = tk.StringVar(value="—")
         self.my_color = tk.StringVar(value="White")
         self.watch_both = tk.BooleanVar(value=True)
+        self.suggest_for = tk.StringVar(value="Both")
         self.turn_setting = tk.StringVar(value="Auto")
         self.orientation = tk.StringVar(value="Auto")
         self.first_turn = tk.StringVar(value="My turn")
         self.markers = tk.BooleanVar(value=False)
         self.auto_minimize = tk.BooleanVar(value=False)
         self.arrow_color = "#63dec0"
-        self.status = tk.StringVar(value="Looking for a chessboard on your screen…")
-        self.recognition = tk.StringVar(value="Waiting for a screen board")
+        self.status = tk.StringVar(value="")
+        self.recognition = tk.StringVar(value="Automatic detection")
         self.ownership = tk.StringVar(value="Your pieces: —    Opponent: —")
-        self.turn_label = tk.StringVar(value="Waiting for a position")
-        self.move_label = tk.StringVar(value="Looking for board…")
-        self.detail = tk.StringVar(value="Arrows follow both players automatically.")
+        self.turn_label = tk.StringVar(value="Board detection")
+        self.move_label = tk.StringVar(value="Finding board…")
+        self.detail = tk.StringVar(value="Keep the full board visible.")
         self.eval_label = tk.StringVar(value="—")
         self.depth_label = tk.StringVar(value="—")
         self.read_quality = tk.StringVar(value="Paused")
@@ -89,7 +91,6 @@ class ChessLab:
         self.vision_pool = ThreadPoolExecutor(max_workers=1)
         self.results = queue.Queue()
         self.vision_results = queue.Queue()
-        from interface import build_ui
         build_ui(self)
         root.bind("<Map>", self.window_restored, add="+")
         self.capture_visibility_changed()
@@ -188,7 +189,7 @@ class ChessLab:
     def drain_shortcuts(self):
         if self.hotkey is None:
             return
-        if self.hotkey.error:
+        if self.hotkey.error and self.hotkey.error != self.shortcut_status.get():
             self.shortcut_status.set(self.hotkey.error)
         try:
             while True:
@@ -220,7 +221,13 @@ class ChessLab:
         self.my_color.set(value)
         self.update_position_labels()
         self.request_analysis()
-        self.status.set(f"You play {value}. Arrows only appear for your pieces, on your turn.")
+
+    def suggestion_side_changed(self, value):
+        self.watch_both.set(value == "Both")
+        if value != "Both":
+            self.my_color.set(value)
+        self.update_position_labels()
+        self.request_analysis()
 
     def orientation_changed(self, _=None):
         self.capture_generation += 1
@@ -235,15 +242,14 @@ class ChessLab:
     def update_position_labels(self):
         if not self.board:
             self.ownership.set("Your pieces: —    Opponent: —")
-            self.turn_label.set("Waiting for a position")
+            self.turn_label.set("Board detection")
             return
         own = sum(p.color == self.color for p in self.board.piece_map().values())
         other = len(self.board.piece_map())-own
         self.ownership.set(f"Your {self.my_color.get().lower()} pieces: {own}    Opponent: {other}")
-        if self.watch_both.get():
-            self.turn_label.set("White to move" if self.board.turn else "Black to move")
-        else:
-            self.turn_label.set("Your turn" if self.board.turn == self.color else "Opponent's turn")
+        self.turn_label.set("White to move" if self.board.turn else "Black to move")
+        if self.turn_uncertain:
+            self.turn_label.set(self.turn_label.get()+"?")
         if self.board.is_check():
             self.turn_label.set(self.turn_label.get()+" · check")
         if self.board.is_game_over():
@@ -272,30 +278,38 @@ class ChessLab:
         root_okay = set_capture_visibility(self.root, visible)
         overlay_okay = self.overlay.share_visibility_changed(visible)
         if root_okay and overlay_okay:
-            self.capture_status.set("Shown on screen share" if visible else "Hidden where Windows capture exclusion is supported")
+            self.capture_status.set("Controls and arrows are shared." if visible else "Hidden on supported Windows recorders.")
         else:
             self.capture_status.set("Windows could not apply this capture setting")
 
-    def request_analysis(self):
+    def clear_analysis(self):
         self.version += 1
         self.suggestion = None
         self.eval_label.set("—")
         self.depth_label.set("—")
-        self.overlay.hide()
+        self.response_label.set("—")
+        self.search_label.set("—")
+        self.quality_label.set("")
         self.needs_analysis = False
-        self.quality_label.set("…  Analysing" if self.board else "—  Waiting")
+        self.overlay.hide()
+
+    def request_analysis(self, *, since=None):
+        if not self.reading:
+            return
+        self.position_since = since or time.perf_counter()
+        self.clear_analysis()
         if not self.board:
-            self.move_label.set("Looking for board…")
+            self.move_label.set("Finding board…")
             self.detail.set("Keep the full chessboard visible.")
         elif self.board.is_game_over():
             self.move_label.set("Game over")
             self.detail.set(self.board.result())
         elif not self.watch_both.get() and self.board.turn != self.color:
-            self.move_label.set("Opponent's turn")
-            self.detail.set("Watching all pieces. Your arrow updates after their move.")
+            self.move_label.set("Waiting for " + self.my_color.get())
+            self.detail.set("Suggestions resume on that side’s turn.")
         else:
             self.move_label.set("Finding a move…")
-            self.detail.set("Analysing the recognised position locally.")
+            self.detail.set("Analysing with Stockfish")
             self.needs_analysis = True
             self.dispatch_analysis()
 
@@ -348,14 +362,15 @@ class ChessLab:
                     elif result and self.board and result["fen"] == self.board.fen():
                         self.suggestion = result
                         move = chess.Move.from_uci(result["move"])
-                        self.move_label.set(self.board.san(move)+"   "+move.uci()[:2]+" → "+move.uci()[2:4])
-                        self.detail.set("Engine's strongest move" if result["strongest"] else f"Simulated {result['elo']} strength")
+                        self.move_label.set(self.board.san(move))
+                        self.detail.set(move.uci()[:2]+" → "+move.uci()[2:4])
                         quality = result.get("quality","Best")
                         icon, color = GRADES.get(quality,GRADES["Best"])
                         self.quality_label.set(f"{icon}  {quality}")
                         self.quality_chip.configure(text_color=color)
                         elapsed = round((time.perf_counter()-self.position_since)*1000) if self.position_since else result.get("analysis_ms",0)
-                        self.response_label.set(f"{result.get('analysis_ms',0)} ms search · {elapsed} ms update")
+                        self.search_label.set(f"{result.get('analysis_ms',0)} ms")
+                        self.response_label.set(f"{elapsed} ms")
                         cp = result["best_cp"]*(1 if self.board.turn else -1)
                         self.eval_label.set(f"{cp/100:+.2f}" if abs(cp)<90000 else "Mate")
                         self.depth_label.set(str(result["depth"]))
@@ -374,15 +389,18 @@ class ChessLab:
                     if error:
                         raise ValueError(error)
                     if result is None:
+                        self.search_misses += 1
+                        self.next_search_at = time.monotonic() + min(1.2, .25*self.search_misses)
                         self.read_quality.set("Searching")
-                        self.status.set("Looking for a chessboard. Keep the full board visible.")
+                        self.status.set("For a new theme, show the starting position.")
                         continue
                     reading, box, orientation, method, detected_region = result
                     if detected_region:
+                        self.search_misses = 0
                         self.region = detected_region
                         self.pending, self.stable = None, 0
                         self.log("board_found", region=detected_region)
-                        self.status.set("Board found. Following both players automatically.")
+                        self.status.set("Board found. Checking the position…")
                     self.needs_alignment = False
                     if box is not None:
                         x, y, _, _ = self.region
@@ -420,8 +438,12 @@ class ChessLab:
         self.sync = False
         self.pending, self.stable = None, 0
         self.read_btn.configure(text="Pause")
-        self.read_quality.set("Reading")
-        self.status.set("Watching your screen. The board is found automatically.")
+        self.search_misses = 0
+        self.next_search_at = 0.
+        self.read_quality.set("Searching" if self.region is None else "Checking")
+        self.move_label.set("Finding board…" if self.region is None else "Checking board…")
+        self.detail.set("Keep the full board visible.")
+        self.status.set("Watching for a 2D chessboard on your screen.")
         self.log("reader_start", color=self.my_color.get())
         if self.tray:
             self.tray.set_watching(True)
@@ -435,9 +457,15 @@ class ChessLab:
         self.capture_generation += 1
         self.reading = False
         self.sync = False
+        self.capture.close()
+        self.clear_analysis()
         self.overlay.hide(clear=True)
         self.read_quality.set("Paused")
-        self.status.set("Paused · screen watching is off")
+        self.preview.show(None)
+        self.turn_label.set("Board detection")
+        self.move_label.set("Watching paused")
+        self.detail.set("Resume to check the board.")
+        self.status.set("Screen capture is off.")
         if hasattr(self, "read_btn"):
             self.read_btn.configure(text="Resume")
         if self.tray:
@@ -454,12 +482,15 @@ class ChessLab:
     def initial_board(self, placement):
         if placement != chess.Board().board_fen() and self.resume_board is not None:
             try:
-                b, _ = track_position(self.resume_board, placement)
+                b, moves = self.track_reading(self.resume_board, placement)
+                if moves:
+                    self.turn_uncertain = False
                 self.seed_source = "resume"
                 self.resume_board = None
                 return b
             except ValueError:
                 pass
+        self.turn_uncertain = False
         opening = opening_position(placement)
         if opening is None:
             opening = opening_position(rotate_placement(placement))
@@ -475,13 +506,30 @@ class ChessLab:
         self.resume_board = None
         turn = self.turn_setting.get() != "Black" if self.turn_setting.get() != "Auto" else self.color
         b = chess.Board(f"{placement} {'w' if turn else 'b'} - - 0 1")
-        if self.turn_setting.get()=="Auto" and not b.is_valid():
+        if self.turn_setting.get() == "Auto":
+            valid = b.is_valid()
             b.turn = not b.turn
+            self.turn_uncertain = valid and b.is_valid()
+            if valid:
+                b.turn = not b.turn
         if not b.is_valid():
             raise ValueError("Check your colour, first-turn setting, board direction, and recognised pieces.")
         return b
 
+    def track_reading(self, board, placement):
+        """A midgame still may fit either turn. Let the first move resolve it."""
+        try:
+            return track_position(board, placement)
+        except ValueError:
+            if not self.turn_uncertain or self.turn_setting.get() != "Auto":
+                raise
+            alternate = board.copy(stack=False)
+            alternate.turn = not alternate.turn
+            return track_position(alternate, placement)
+
     def consume_reading(self, placement, confidence, uncertain):
+        if self.sync and self.board is not None and placement == self.pending and len(uncertain) <= 4:
+            return
         if placement == rotate_placement(chess.Board().board_fen()):
             self.correct_orientation()
             placement = chess.Board().board_fen()
@@ -491,7 +539,7 @@ class ChessLab:
             supported = False
             if self.board is not None and len(uncertain)<=4:
                 try:
-                    candidate, _ = track_position(self.board, placement)
+                    candidate, _ = self.track_reading(self.board, placement)
                     changed = {chess.square_name(sq) for sq in chess.SQUARES
                                if self.board.piece_at(sq) != candidate.piece_at(sq)}
                     supported = not changed.intersection(uncertain)
@@ -510,7 +558,7 @@ class ChessLab:
         if self.stable < 2:
             self.sync = False
             self.overlay.hide()
-            self.recognition.set("Scanning all pieces · waiting for a settled position…")
+            self.read_quality.set("Checking")
             return
         changed = False
         if self.board is None:
@@ -521,6 +569,7 @@ class ChessLab:
             self.log("initial_position", fen=self.board.fen())
         elif placement == chess.Board().board_fen() and placement != self.board.board_fen():
             self.board = chess.Board()
+            self.turn_uncertain = False
             self.resume_board = None
             self.session_id += 1
             self.turn_setting.set("Auto")
@@ -528,7 +577,7 @@ class ChessLab:
             self.log("new_game_detected", fen=self.board.fen())
         else:
             try:
-                b, moves = track_position(self.board, placement)
+                b, moves = self.track_reading(self.board, placement)
             except ValueError:
                 b = opening_position(placement)
                 if b is None:
@@ -539,6 +588,7 @@ class ChessLab:
                     raise
                 moves = []
                 self.board = b
+                self.turn_uncertain = False
                 self.resume_board = None
                 self.session_id += 1
                 self.turn_setting.set("Auto")
@@ -546,27 +596,39 @@ class ChessLab:
                 self.log("new_game_detected", fen=b.fen(), session=self.session_id)
                 changed = True
             if moves:
-                self.log("screen_moves", fen=self.board.fen(), moves=[m.uci() for m in moves])
+                self.turn_uncertain = False
+                self.turn_setting.set("Auto")
+                self.log("screen_moves", fen=b.fen(), moves=[m.uci() for m in moves])
                 self.board = b
                 changed = True
         self.sync = True
         self.scan_failures = 0
         self.scan_fail_started = None
         self.read_quality.set("Live")
-        self.recognition.set(f"All 64 squares read · {self.reader.last_method}\n"+
-                             ("Black at bottom" if self.flipped else "White at bottom"))
+        self.recognition.set(("Black" if self.flipped else "White")+" at bottom")
+        self.preview.show(self.board, self.flipped)
         self.update_position_labels()
-        self.status.set(("White" if self.board.turn else "Black")+" to move · following the game")
-        if changed:
-            self.position_since = self.pending_since
-            self.request_analysis()
+        self.update_board_status()
+        if changed or self.suggestion is None:
+            self.request_analysis(since=self.pending_since)
         self.update_arrows()
+
+    def update_board_status(self):
+        if self.turn_uncertain:
+            self.status.set("Turn estimated. Set it below or wait for a move.")
+        elif self.region:
+            width = self.region[2] - self.region[0]
+            self.status.set(f"{self.recognition.get()}   ·   {width} px   ·   {self.reader.last_method}")
 
     def scan_tick(self):
         if self.closed:
             return
         try:
-            if self.reading and not self.vision_busy:
+            if not self.reading:
+                self.root.after(180, self.scan_tick)
+            elif self.region is None and time.monotonic() < self.next_search_at:
+                self.root.after(100, self.scan_tick)
+            elif not self.vision_busy:
                 if self.capture_visible.get() or getattr(self.overlay, "affinity_applied", None) is not False:
                     was_visible = self.overlay.visible
                     self.overlay.hide()
@@ -596,10 +658,14 @@ class ChessLab:
                     self.root.after(180, self.scan_capture)
                     return
                 searching = self.region is None
-                image = ImageGrab.grab(all_screens=True) if searching else self.capture.grab(self.region)
+                image = None if searching else self.capture.grab(self.region, skip_unchanged=self.sync)
                 # Restore the existing arrow immediately after capture. Matching
                 # runs on a worker so its animation and the panel remain smooth.
-                self.update_arrows()
+                if not self.overlay.visible and (self.suggestion or self.markers.get()):
+                    self.update_arrows()
+                if not searching and image is None:
+                    self.root.after(self.timing[1], self.scan_tick)
+                    return
                 generation = self.capture_generation
                 reader = self.reader
                 options = dict(align=self.needs_alignment, orientation=self.orientation.get(),
@@ -611,7 +677,7 @@ class ChessLab:
                 def task():
                     try:
                         if searching:
-                            found = find_board(image, reader, origin=origin, hint=hint)
+                            found = find_board(ImageGrab.grab(all_screens=True), reader, origin=origin, hint=hint)
                             result = None if found is None else (found.reading, None, found.flipped, found.method, found.box)
                         else:
                             result = recognize_frame(reader, image, **options)+(None,)
@@ -620,8 +686,9 @@ class ChessLab:
                         output.put((generation, None, str(exc)))
                 self.vision_pool.submit(task)
             except Exception as exc:
+                self.vision_busy = False
                 self.report_scan_error(exc)
-        self.root.after(self.timing[1] if self.region else 350, self.scan_tick)
+        self.root.after(self.timing[1] if self.region else 60, self.scan_tick)
 
     def report_scan_error(self, exc):
         self.sync = False
@@ -655,23 +722,23 @@ class ChessLab:
             self.resume_board = self.board.copy(stack=True)
         if self.region is not None:
             self.hint_region = self.region
-        self.version += 1
+        self.clear_analysis()
         self.capture_generation += 1
         self.board = self.region = self.locked_orientation = None
         self.pending, self.stable = None, 0
         self.pending_since = self.position_since = None
-        self.suggestion = None
-        self.needs_analysis = self.sync = False
+        self.sync = False
         self.scan_failures = 0
         self.scan_fail_started = None
         self.overlay.hide(clear=True)
         self.capture.close()
-        self.reader.reset_frame_cache()
-        self.move_label.set("Looking for the next board…")
-        self.detail.set("Watching continues between games.")
-        self.turn_label.set("Waiting for a game")
-        self.quality_label.set("—  Waiting")
-        self.response_label.set("Waiting for a board")
+        # The vision worker owns the cache. Queue a reset behind any stale
+        # scan, before the next search, so a rescan cannot race that scan.
+        self.vision_pool.submit(self.reader.reset_frame_cache)
+        self.preview.show(None)
+        self.move_label.set("Finding board…")
+        self.detail.set("Keep the full board visible.")
+        self.turn_label.set("Board detection")
         self.read_quality.set("Searching")
         self.status.set(message)
         self.log("board_lost", session=self.session_id)
@@ -690,19 +757,23 @@ class ChessLab:
             self.board.turn = value == "White"
             if not self.board.is_valid():
                 self.board.turn = not self.board.turn
+                self.turn_setting.set("White" if self.board.turn else "Black")
                 self.status.set("That turn does not fit the position.")
                 return
-            self.update_position_labels()
-            self.request_analysis()
+            self.turn_uncertain = False
+            if self.reading:
+                self.update_position_labels()
+                self.update_board_status()
+                self.request_analysis()
 
     def rescan(self):
-        self.capture_generation += 1
-        self.board = None
-        self.sync = False
-        self.pending, self.stable = None, 0
-        self.needs_alignment = True
-        self.request_analysis()
-        self.start_read()
+        """Force a desktop search instead of repeatedly reading a stale crop."""
+        self.enter_board_search("Searching all displays…")
+        self.hint_region = None
+        if not self.reading:
+            self.start_read()
+        self.next_search_at = 0.
+        self.search_misses = 0
 
     def export_log(self):
         name = filedialog.asksaveasfilename(parent=self.root, title="Export research log",
@@ -725,7 +796,6 @@ class ChessLab:
             self.tray.stop()
         self.pool.shutdown(wait=False, cancel_futures=True)
         self.vision_pool.shutdown(wait=False, cancel_futures=True)
-        self.capture.close()
         threading.Thread(target=self.engine.close, daemon=False).start()
         # Cancel timers before destroying Tcl commands, including tray polling.
         for callback in self.root.tk.splitlist(self.root.tk.call("after", "info")):
@@ -737,6 +807,7 @@ class ChessLab:
         self.read_btn = self.scale = None
         self.hide_btn = None
         self.quality_chip = self.logo = None
+        self.preview = None
         # Release Tcl variables on the UI thread, even if Python later collects
         # a completed worker task from another thread.
         for name, value in list(vars(self).items()):

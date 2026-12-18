@@ -21,8 +21,9 @@ class RegionCapture:
         self.desktop = self.memory = self.bitmap = self.old = None
         self.size = None
         self.bits = ctypes.c_void_p()
+        self.previous = None
 
-    def grab(self, box):
+    def grab(self, box, skip_unchanged=False):
         if sys.platform != "win32":
             return ImageGrab.grab(bbox=box)
         u, g = ctypes.windll.user32, ctypes.windll.gdi32
@@ -52,7 +53,16 @@ class RegionCapture:
         if not g.BitBlt(self.memory,0,0,w,h,self.desktop,x1,y1,0x00CC0020 | 0x40000000):
             raise OSError("Screen capture failed")
         g.GdiFlush()
-        return Image.frombytes("RGB",(w,h),ctypes.string_at(self.bits,w*h*4),"raw","BGRX")
+        pixels = ctypes.string_at(self.bits, w*h*4)
+        return self._decode(pixels, (w, h), skip_unchanged)
+
+    def _decode(self, pixels, size, skip_unchanged):
+        # Never skip the second frame used to confirm a new position. Once
+        # synchronised, avoid conversion and recognition for identical pixels.
+        if skip_unchanged and pixels == self.previous:
+            return None
+        self.previous = pixels
+        return Image.frombytes("RGB", size, pixels, "raw", "BGRX")
 
     def close(self):
         if sys.platform=="win32":
@@ -63,3 +73,4 @@ class RegionCapture:
             if self.desktop:u.ReleaseDC(None,self.desktop)
         self.desktop=self.memory=self.bitmap=self.old=None
         self.size=None
+        self.previous=None

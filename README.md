@@ -1,16 +1,16 @@
 # Silent Chess
 
-Silent Chess 1.4 is a Windows desktop app that finds a supported visible 2D
-chessboard, follows moves, and draws suggested moves on that board.
-This repository and its release downloads are private.
+Silent Chess is a Windows desktop app for local chess analysis. It finds a
+visible 2D chessboard, follows moves and shows Stockfish suggestions.
+Use it for study and games where engine assistance is permitted.
 
-## Download and share
+<img src="docs/control-panel.png" width="378" alt="Silent Chess showing a knight move, the recognised board and analysis controls">
+
+## Download
 
 Download [SilentChess.exe from the latest release](https://github.com/silent4039/Silent-Chess/releases/latest/download/SilentChess.exe).
-The matching source archive and SHA-256 checksums are attached to the same release.
-Friends need access to this private repository before a shared link will work.
-Add them as collaborators in the repository settings; sharing the link alone
-does not grant access.
+The latest release may predate this branch. To run these changes, build from
+this checkout using the steps below.
 
 ## Controls
 
@@ -19,11 +19,16 @@ does not grant access.
 - Closing the panel hides it to the tray. Use **Quit Silent Chess** to exit.
 - **Show on screen share** starts off. The controls and arrows use Windows capture
   exclusion where the recorder supports it. This does not cover every capture method.
-- Watching starts automatically. There is no Setup page or embedded Board tab.
+- Watching starts automatically. Check the miniature board to verify the
+  pieces and orientation. **Rescan** searches all displays and resumes watching.
+- **Side to move** lets you confirm an estimated turn marked with a question
+  mark. In Auto, the first observed move can correct the estimate.
+- **Suggest for** selects Both, White or Black independently of orientation.
+- **Use best move** can be switched off to reveal the simulated Elo controls.
 
-Exit older copies before opening the latest executable. When joining midgame,
-use Turn to establish whose move it is. Estimated move grades and simulated Elo
-are app heuristics, not official platform ratings or grades.
+Exit older copies from their tray menus before opening the executable so F2
+is available. For an unfamiliar 2D theme, display the starting position once.
+Move grades and simulated Elo are estimates.
 
 See [application details](docs/APP_DETAILS.md) for recognition limits, speed modes,
 capture support, and game-switch recovery. This release is for Windows only.
@@ -42,11 +47,10 @@ distributed as release assets.
 
 ## Validation
 
-The packaged v1.4 executable passed two native capture checks covering startup,
-reopening, visibility toggles, and reader fallback. Board tracking and tray
-regression checks also passed. Full checks include F2 registration; close other
-copies before running them so the shortcut is available. See application details
-for the limits of the earlier live board tests.
+The self-tests include small boards on wide desktops, negative monitor origins,
+flipped positions at fractional scale, captures, turn recovery, rescan and
+unchanged frames. Windows integration tests also exercise the tray, capture
+settings and F2 registration. Close other copies before running the full suite.
 
 ## License
 

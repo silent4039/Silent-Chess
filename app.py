@@ -24,7 +24,8 @@ def main():
     app.enable_tray()
     app.enable_shortcuts()
     app.pool.submit(app.engine.start)
-    app.vision_pool.submit(opening_positions)
+    # Let the first scan run while the engine and opening index warm up.
+    app.pool.submit(opening_positions)
     root.mainloop()
 
 if __name__ == "__main__":

@@ -39,11 +39,18 @@ def square_patch(image: Image.Image, row: int, col: int) -> Image.Image:
 
 def changed_tiles(reader, image):
     """Cheap checks on every square; classify only squares whose pixels changed."""
-    a = np.asarray(image.convert("RGB").resize((256, 256), Image.Resampling.BILINEAR), dtype=np.int16)
+    if image.mode != "RGB":
+        image = image.convert("RGB")
+    a = np.asarray(image.resize((256, 256), Image.Resampling.BILINEAR), dtype=np.int16)
     tiles = a.reshape(8,32,8,32,3).transpose(0,2,1,3,4).reshape(64,32,32,3)
     previous = getattr(reader, "_previous_tiles", None)
     changed = np.ones(64, dtype=bool) if previous is None else np.mean(np.abs(tiles-previous), axis=(1,2,3)) > .45
-    reader._previous_tiles = tiles
+    # Compare against the last classified pixels. Otherwise a slow fade can
+    # change the whole piece in steps smaller than the per-frame threshold.
+    if previous is None:
+        reader._previous_tiles = tiles
+    else:
+        previous[changed] = tiles[changed]
     reader.last_changed_count = int(np.count_nonzero(changed))
     if not hasattr(reader, "_tile_records"):
         reader._tile_records = [None]*64
@@ -51,7 +58,11 @@ def changed_tiles(reader, image):
 
 
 def signature(patch: Image.Image) -> tuple[np.ndarray, np.ndarray]:
-    a = np.asarray(patch.convert("RGB").resize((40, 40), Image.Resampling.LANCZOS),
+    if patch.mode != "RGB":
+        patch = patch.convert("RGB")
+    if all(low == high for low, high in patch.getextrema()):
+        return np.zeros((40, 40, 4), np.float32), np.zeros((40, 40), np.float32)
+    a = np.asarray(patch.resize((40, 40), Image.Resampling.LANCZOS),
                    dtype=np.float32) / 255.
     # Estimate the background from the outside of this square, so highlights
     # and either square colour can be handled without a separate piece set.
@@ -86,7 +97,7 @@ class VisionReader:
     def ready(self):
         return self.features is not None
 
-    def learn(self, image: Image.Image, flipped=False):
+    def learn(self, image: Image.Image, flipped=False, fields=None):
         self._previous_tiles = None
         self._tile_records = [None]*64
         features, symbols = [], []
@@ -95,7 +106,7 @@ class VisionReader:
             for col in range(8):
                 sq = screen_square(row, col, flipped)
                 piece = board.piece_at(sq)
-                f, _ = signature(square_patch(image, row, col))
+                f, _ = fields[row][col] if fields else signature(square_patch(image, row, col))
                 features.append(f)
                 symbols.append(piece.symbol() if piece else ".")
         self.features = np.stack(features)
@@ -133,6 +144,26 @@ class VisionReader:
                     self._tile_records[index] = (".", 1., False)
                     continue
                 distances = np.mean((self.features - f) ** 2, axis=(1, 2, 3))
+                # A piece can shift by a pixel at fractional browser zoom.
+                # Retry only poor matches, keeping the original confidence
+                # and separation checks for competing piece types.
+                if .025 < distances.min() < .13:
+                    closest = np.argsort(distances)[:8]
+                    templates = self.features[closest]
+                    distances[closest] = np.inf
+                    for dy in (-1, 0, 1):
+                        for dx in (-1, 0, 1):
+                            shifted = np.roll(f, (dy, dx), axis=(0, 1))
+                            alt = np.mean((templates-shifted)**2, axis=(1, 2, 3))
+                            # Compare colour only where both silhouettes are
+                            # solid. A light outline on a light square can
+                            # otherwise turn a black queen into a white king.
+                            overlap = (templates[..., 1:]*shifted[..., :1] -
+                                       shifted[..., 1:]*templates[..., :1])
+                            alt += np.mean(overlap**2, axis=(1, 2, 3))
+                            if dx or dy:
+                                alt += .00025
+                            distances[closest] = np.minimum(distances[closest], alt)
                 by_symbol = {}
                 for s, d in zip(self.symbols, distances):
                     by_symbol[s] = min(by_symbol.get(s, 1e9), float(d))
@@ -275,9 +306,9 @@ class AutoReader:
         if self.learned:
             self.learned.flipped = value
 
-    def learn(self, image, flipped=False):
+    def learn(self, image, flipped=False, fields=None):
         learned = VisionReader()
-        confidence = learned.learn(image, flipped)
+        confidence = learned.learn(image, flipped, fields)
         self.learned = learned
         self.flipped = flipped
         self.profile.parent.mkdir(parents=True, exist_ok=True)
@@ -305,35 +336,41 @@ class AutoReader:
 
 def fit_image_board(image, return_bounds=False):
     """Align the regular square grid in an image cropped close to the board."""
-    a = np.asarray(image.convert("RGB"), dtype=np.float32)
+    a = np.asarray(image if image.mode == "RGB" else image.convert("RGB"), dtype=np.int16)
     h, w = a.shape[:2]
     if abs(w/h - 1.) > .12:
         raise ValueError("Crop the image close to just the 8×8 board first.")
-    dx = np.mean(np.abs(np.diff(a, axis=1)), axis=(0, 2))
-    dy = np.mean(np.abs(np.diff(a, axis=0)), axis=(1, 2))
-    def best_origin(edges, cell):
-        best = (-1., 0.)
-        for start in np.arange(-cell*.15, cell*.15+1, .6):
-            points = start + np.arange(1, 8)*cell
-            values = []
-            for point in points:
-                at = int(round(point))-1
-                values.append(float(np.max(edges[max(0, at-1):min(len(edges), at+2)])))
-            # Prefer seven consistent boundaries over a few piece-base edges.
-            value = sum(sorted(values)[:6])
-            if value > best[0]:
-                best = value, start
-        return best
-    best = (-1, 0, 0, 0)
-    for cell in np.arange(min(w, h)/8*.92, max(w, h)/8*1.025, .2):
-        sx, x = best_origin(dx, cell)
-        sy, y = best_origin(dy, cell)
-        if sx + sy > best[0]:
-            best = sx+sy, x, y, cell
-    _, x, y, cell = best
-    bounds = (round(x), round(y), round(x+8*cell), round(y+8*cell))
+    dx, dy = grid_edges(a)
+    # Score all seven inner edges together at native resolution. Give some
+    # credit to adjacent pixels for grids rounded at fractional zoom levels.
+    sizes = np.arange(round(min(w, h)*.92), round(max(w, h)*1.08)+1)
+    margin = max(5, round(max(w, h)*.05))
+    starts = np.arange(-margin, margin+1)
+    offsets = np.rint(sizes[:, None]*np.arange(1, 8)/8).astype(int)
+    indices = starts[None, :, None] + offsets[:, None, :] - 1
+
+    def best_origin(edges):
+        blurred = np.convolve(edges, [.35, 1., .35], "same")
+        values = blurred[indices.clip(0, len(edges)-1)]
+        # A single bright toolbar or piece base must not dominate a grid.
+        scores = values.sum(axis=2) - values.max(axis=2)
+        return scores.max(axis=1), starts[scores.argmax(axis=1)]
+
+    sx, xs = best_origin(dx)
+    sy, ys = best_origin(dy)
+    i = int(np.argmax(sx + sy))
+    x, y, size = int(xs[i]), int(ys[i]), int(sizes[i])
+    bounds = (x, y, x+size, y+size)
     crop = image.crop(bounds)
     return (crop, bounds) if return_bounds else crop
+
+
+def grid_edges(pixels):
+    """Mean RGB edge strength along each axis of a signed RGB array."""
+    # Reduce the contiguous dimension first, without a full float copy.
+    x = np.abs(np.diff(pixels, axis=1)).sum(axis=0, dtype=np.int32).mean(axis=1) / pixels.shape[0]
+    y = np.abs(np.diff(pixels, axis=0)).mean(axis=(1, 2))
+    return x, y
 
 
 def infer_orientation(placement, fallback=False):
@@ -359,7 +396,8 @@ def opening_positions():
     result, depths, ambiguous = {}, {}, set()
     b = chess.Board()
     def visit(depth):
-        key, fen, plies = b.board_fen(), b.fen(), 3-depth
+        fen = b.fen()
+        key, plies = fen.partition(" ")[0], 3-depth
         # Transpositions with the same rule state are safe. Different move
         # counters don't matter here; different turn/rights/EP state does.
         if plies < depths.get(key, 99):
@@ -380,9 +418,9 @@ def opening_positions():
 def opening_position(placement):
     if placement == chess.Board().board_fen():
         return chess.Board()
-    # Opening recovery is relevant only while all 32 pieces are still present.
+    # The first capture can occur on ply three (e.g. e4 d5 exd5).
     b = chess.Board.empty(); b.set_board_fen(placement)
-    if len(b.piece_map()) != 32:
+    if chess.popcount(b.occupied) not in (31, 32):
         return None
     try:
         short, _ = track_position(chess.Board(), placement)
@@ -424,28 +462,40 @@ def recognize_frame(reader, image, align=False, orientation="Auto", locked=None,
 
 def track_position(board, placement, max_plies=2):
     """Recover a unique path of one or two moves, preserving complete rule state."""
-    if placement == board.board_fen():
+    target = chess.BaseBoard(placement)
+    if target == board:
         return board.copy(stack=True), []
-    # Most frames are unchanged or one move ahead; do that inexpensive pass first.
+    # Each colour moves at most once. Its source is necessarily vacated, even
+    # if the reply captures the moved piece or lands on the original square.
+    def candidates(position):
+        vacated = position.occupied_co[position.turn] & ~target.occupied_co[position.turn]
+        return position.generate_legal_moves(from_mask=vacated)
+
+    def replay(moves):
+        result = board.copy(stack=True)
+        for move in moves:
+            result.push(move)
+        return result, moves
+
     next_positions = []
-    for move in list(board.legal_moves):
-        b = board.copy(stack=True)
+    for move in candidates(board):
+        b = board.copy(stack=False)
         b.push(move)
-        if b.board_fen() == placement:
-            return b, [move]
+        if target == b:
+            return replay([move])
         next_positions.append((b, move))
     if max_plies >= 2:
         found = []
         for b, first in next_positions:
-            for second in list(b.legal_moves):
+            for second in list(candidates(b)):
                 b.push(second)
-                if b.board_fen() == placement:
-                    found.append((b.copy(stack=True), [first, second]))
+                if target == b:
+                    found.append([first, second])
                     if len(found) > 1:
                         raise ValueError("More than one move history fits. Rescan on your turn.")
                 b.pop()
         if len(found) == 1:
-            return found[0]
+            return replay(found[0])
     raise ValueError("Position is out of sync. Rescan when it is your turn.")
 
 

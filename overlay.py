@@ -170,5 +170,5 @@ class ScreenArrow:
             x, y, cell = self.target
             radius = cell*(.20 + .035*math.sin(time.monotonic()*4.2))
             self.cv.coords(self.ring, x-radius, y-radius, x+radius, y+radius)
-        if self.win and self.win.winfo_exists():
+        if self.visible and self.target and self.win and self.win.winfo_exists():
             self.timer = self.root.after(70, self.animate)
