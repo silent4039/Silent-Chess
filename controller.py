@@ -38,6 +38,7 @@ class ChessLab:
         self.pending, self.stable = None, 0
         self.suggestion = None
         self.busy = self.needs_analysis = False
+        self.analysis_retried = False
         self.version = 0
         self.capture_generation = 0
         self.vision_busy = False
@@ -257,10 +258,24 @@ class ChessLab:
 
     def strength_slide(self, value):
         number = max(100, min(3000, round(float(value)/50)*50))
+        self.strongest.set(False)
+        self.scale.set(number)
         self.elo.set(number)
         self.elo_label.set(str(number))
 
+    def commit_elo(self, confirm=False):
+        try:
+            number = max(100, min(3000, int(self.elo_label.get())))
+        except ValueError:
+            self.elo_label.set(str(self.elo.get()))
+            return
+        if number != self.elo.get() or (confirm and self.strongest.get()):
+            self.set_strength(number)
+        else:
+            self.elo_label.set(str(number))
+
     def set_strength(self, number):
+        self.strongest.set(False)
         self.scale.set(number)
         self.elo.set(number)
         self.elo_label.set(str(number))
@@ -291,6 +306,7 @@ class ChessLab:
         self.search_label.set("—")
         self.quality_label.set("")
         self.needs_analysis = False
+        self.analysis_retried = False
         self.overlay.hide()
 
     def request_analysis(self, *, since=None):
@@ -298,6 +314,8 @@ class ChessLab:
             return
         self.position_since = since or time.perf_counter()
         self.clear_analysis()
+        if self.sync:
+            self.read_quality.set("Live")
         if not self.board:
             self.move_label.set("Finding board…")
             self.detail.set("Keep the full chessboard visible.")
@@ -320,7 +338,7 @@ class ChessLab:
         self.needs_analysis = False
         version, board = self.version, self.board.copy(stack=True)
         elo, strongest = self.elo.get(), self.strongest.get()
-        budget = self.timing[0]
+        budget = max(.20, self.timing[0]) if self.analysis_retried else self.timing[0]
         output, engine = self.results, self.engine
         def task():
             try:
@@ -328,9 +346,13 @@ class ChessLab:
                     result = engine.analyse(board, elo, strongest, seconds=budget)
                 else:
                     result = engine.analyse(board, elo, strongest)
+                if not result or result.get("fen") != board.fen():
+                    raise ValueError("No move returned for the current position.")
+                if chess.Move.from_uci(result["move"]) not in board.legal_moves:
+                    raise ValueError("The engine returned an illegal move.")
                 output.put((version, result, None))
             except Exception as exc:
-                output.put((version, None, str(exc)))
+                output.put((version, None, str(exc) or type(exc).__name__))
         self.pool.submit(task)
 
     def poll_results(self):
@@ -356,9 +378,19 @@ class ChessLab:
                 self.busy = False
                 if version == self.version:
                     if error:
-                        self.move_label.set("Engine unavailable")
-                        self.detail.set(error)
                         self.log("engine_error", error=error)
+                        # Retry from the result queue. Once the screen is
+                        # steady there may be no more vision callbacks.
+                        if not self.analysis_retried and self.sync and self.reading:
+                            self.analysis_retried = True
+                            self.needs_analysis = True
+                            self.move_label.set("Retrying search…")
+                            self.detail.set("Waiting for Stockfish")
+                        else:
+                            self.read_quality.set("Engine error")
+                            self.move_label.set("No suggestion")
+                            self.detail.set("Press Rescan to try again.")
+                            self.status.set(error[:100])
                     elif result and self.board and result["fen"] == self.board.fen():
                         self.suggestion = result
                         move = chess.Move.from_uci(result["move"])
@@ -661,7 +693,7 @@ class ChessLab:
                 image = None if searching else self.capture.grab(self.region, skip_unchanged=self.sync)
                 # Restore the existing arrow immediately after capture. Matching
                 # runs on a worker so its animation and the panel remain smooth.
-                if not self.overlay.visible and (self.suggestion or self.markers.get()):
+                if self.overlay.needs_restore() and (self.suggestion or self.markers.get()):
                     self.update_arrows()
                 if not searching and image is None:
                     self.root.after(self.timing[1], self.scan_tick)

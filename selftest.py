@@ -34,6 +34,100 @@ def render(board, size=640, flipped=False, highlight=()):
 
 
 class Checks(unittest.TestCase):
+    def test_engine_recovers_after_terminated_search(self):
+        from unittest.mock import Mock, patch
+        engine = Engine()
+        broken = Mock()
+        broken.analyse.side_effect = chess.engine.EngineTerminatedError("engine stopped")
+        replacement = Mock()
+        replacement.id = {"name": "Test engine"}
+        replacement.analyse.return_value = [{
+            "pv": [chess.Move.from_uci("e2e4")],
+            "score": chess.engine.PovScore(chess.engine.Cp(20), chess.WHITE),
+            "depth": 8,
+        }]
+        with patch("chess.engine.SimpleEngine.popen_uci", side_effect=[broken, replacement]):
+            try:
+                with self.assertRaises(chess.engine.EngineTerminatedError):
+                    engine.analyse(chess.Board(), strongest=True)
+                broken.close.assert_called_once()
+                self.assertIsNone(engine.engine)
+                self.assertEqual(engine.analyse(chess.Board(), strongest=True)["move"], "e2e4")
+            finally:
+                engine.close()
+
+    def test_arrow_retry_without_another_frame_and_bounded_failure(self):
+        import customtkinter as ctk
+        from controller import ChessLab
+        from unittest.mock import Mock
+        root = ctk.CTk()
+        root.withdraw()
+        app = ChessLab(root)
+        app.engine = Mock()
+        app.overlay = Mock()
+        app.region = (0, 0, 640, 640)
+        board = chess.Board()
+        good = dict(move="e2e4", best_cp=30, depth=9, fen=board.fen())
+        app.engine.analyse.side_effect = [None, good, RuntimeError("offline"), RuntimeError("offline")]
+
+        def drain():
+            # No new camera frames arrive on an unchanged board.
+            for _ in range(2):
+                app.pool.submit(lambda: None).result(timeout=3)
+                app._drain_results()
+
+        try:
+            self.assertTrue(app.watch_both.get())
+            for _ in range(2):
+                app.consume_reading(board.board_fen(), 1., [])
+            drain()
+            self.assertEqual(app.suggestion, good)
+            self.assertEqual(app.overlay.show.call_args.args[1], chess.Move.from_uci("e2e4"))
+            self.assertEqual(app.read_quality.get(), "Live")
+            app.request_analysis()
+            drain()
+            self.assertIsNone(app.suggestion)
+            self.assertEqual(app.engine.analyse.call_count, 4)
+            self.assertFalse(app.busy or app.needs_analysis)
+            self.assertEqual(app.read_quality.get(), "Engine error")
+            self.assertIn("Rescan", app.detail.get())
+        finally:
+            app.close()
+
+    def test_elo_is_visible_and_editing_it_selects_simulated_strength(self):
+        import customtkinter as ctk
+        from controller import ChessLab
+        from unittest.mock import Mock
+        root = ctk.CTk()
+        root.withdraw()
+        app = ChessLab(root)
+        app.request_analysis = Mock()
+        try:
+            self.assertTrue(app.strongest.get())
+            self.assertEqual(app.scale.master.winfo_manager(), "pack")
+            app.elo_label.set("1637")
+            app.commit_elo(confirm=True)
+            self.assertEqual(app.elo.get(), 1637)
+            self.assertEqual(app.scale.get(), 1637)
+            self.assertFalse(app.strongest.get())
+            app.request_analysis.assert_called_once()
+            app.strongest.set(True)
+            app.commit_elo()
+            self.assertTrue(app.strongest.get())
+            app.elo_label.set("invalid")
+            app.commit_elo(confirm=True)
+            self.assertEqual(app.elo_label.get(), "1637")
+            self.assertTrue(app.strongest.get())
+            app.strength_slide(1241)
+            self.assertEqual(app.elo.get(), 1250)
+            self.assertFalse(app.strongest.get())
+            for text, value in (("-10", 100), ("6000", 3000)):
+                app.elo_label.set(text)
+                app.commit_elo()
+                self.assertEqual(app.elo.get(), value)
+        finally:
+            app.close()
+
     def test_small_boards_on_wide_cluttered_displays(self):
         from detector import find_board
         expected = "rnb1kbnr/pppp1ppp/5q2/2P1p3/8/6P1/PP1PPP1P/RNBQKBNR"
@@ -203,6 +297,10 @@ class Checks(unittest.TestCase):
             move=chess.Move.from_uci("e2e4")
             app.overlay.show(region,move,False)
             self.assertEqual(affinity(app.overlay.win),0x11)
+            app.overlay.win.withdraw()
+            self.assertTrue(app.overlay.needs_restore())
+            app.overlay.show(region,move,False)
+            self.assertTrue(app.overlay.win.winfo_viewable())
             app.overlay.hide()
             app.overlay.show(region,move,False)
             self.assertEqual(affinity(app.overlay.win),0x11)

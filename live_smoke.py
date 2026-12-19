@@ -12,6 +12,10 @@ from overlay import native_position
 ctypes.windll.shcore.SetProcessDpiAwareness(2)
 ctk.set_appearance_mode('light')
 root=ctk.CTk();root.withdraw();app=ChessLab(root)
+# This test counts overlay pixels in screenshots. Make the test instance
+# visible to capture, then check exclusion separately below.
+app.capture_visible.set(True)
+app.capture_visibility_changed()
 profile=Path(__file__).parent/'live-smoke-profile.npz'
 app.reader=AutoReader(profile=profile)
 fixture=tk.Toplevel(root);fixture.title('Chess Lab local test board');fixture.overrideredirect(True)
@@ -39,7 +43,7 @@ def finish(ok,reason):
  app.close()
 def check():
  global index,phase
- if time.monotonic()-start>65:
+ if time.monotonic()-start>16:
   finish(False,'Timed out');return
  if app.board and app.board.board_fen()==board.board_fen() and app.suggestion and app.suggestion['fen']==app.board.fen() and app.overlay.visible:
   region=app.region
@@ -58,7 +62,14 @@ def check():
     records[-1]['arrow_pixels_hidden_from_capture']=int(np.sum(np.max(abs(hidden-color),axis=2)<6))
     app.overlay.share_visibility_changed(True)
     ctypes.windll.dwmapi.DwmFlush()
-   if index>=len(sequence):finish(True,'Arrows remained visible through every observed move');return
+   if index == len(sequence):
+    app.stop_read()
+    shown_times.pop(board.fen(), None)
+    if app.overlay.visible or app.suggestion:
+     finish(False,'Pause left a stale arrow');return
+    app.start_read()
+    index+=1;phase=time.monotonic();root.after(30,check);return
+   if index > len(sequence):finish(True,'Arrows updated through six moves and returned after pause/resume');return
    board.push_san(sequence[index]);index+=1;phase=time.monotonic();draw()
  root.after(16,check)
 root.after(250,check);root.mainloop()

@@ -12,6 +12,8 @@ from overlay import native_position
 ctypes.windll.shcore.SetProcessDpiAwareness(2)
 ctk.set_appearance_mode('dark')
 root=ctk.CTk();root.withdraw();app=ChessLab(root)
+app.capture_visible.set(True)
+app.capture_visibility_changed()
 temp=tempfile.TemporaryDirectory();app.reader=AutoReader(profile=Path(temp.name)/'pieces.npz')
 u=ctypes.windll.user32;sw,sh=u.GetSystemMetrics(0),u.GetSystemMetrics(1)
 fixture=tk.Toplevel(root);fixture.overrideredirect(True);fixture.attributes('-topmost',True)

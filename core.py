@@ -543,10 +543,15 @@ class Engine:
 
     def _start(self):
         if self.engine is None:
-            self.engine = chess.engine.SimpleEngine.popen_uci(
+            engine = chess.engine.SimpleEngine.popen_uci(
                 str(resource("stockfish.exe")), timeout=20,
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
-            self.engine.configure({"Threads": 1, "Hash": 64})
+            try:
+                engine.configure({"Threads": 1, "Hash": 64})
+            except Exception:
+                engine.close()
+                raise
+            self.engine = engine
 
     def analyse(self, board: chess.Board, elo=1000, strongest=False, seconds=None):
         with self.lock:
@@ -555,11 +560,20 @@ class Engine:
                 return None
             self._start()
             budget = seconds if seconds is not None else (.65 if strongest else 1.0)
-            infos = self.engine.analyse(board, chess.engine.Limit(time=budget),
-                                        multipv=min(2,board.legal_moves.count()) if strongest else board.legal_moves.count())
-            infos = [i for i in infos if i.get("pv") and "score" in i]
+            # Bound the number of lines on short searches, especially in
+            # complex positions where scoring every legal move can time out.
+            lines = 2 if strongest else max(2, min(32 - elo // 100, round(budget * 200)))
+            try:
+                infos = self.engine.analyse(board, chess.engine.Limit(time=budget),
+                                            multipv=min(lines, board.legal_moves.count()))
+            except (chess.engine.EngineError, OSError, TimeoutError):
+                # The next request must start a fresh process after a crash.
+                failed, self.engine = self.engine, None
+                failed.close()
+                raise
+            infos = [i for i in infos if i.get("pv") and "score" in i and i["pv"][0] in board.legal_moves]
             if not infos:
-                raise RuntimeError("Engine did not return a completed move; retrying next scan.")
+                raise RuntimeError("Stockfish did not complete a legal move in time.")
             chosen, best = select_move(infos, board, elo, strongest)
             ranked = sorted(infos,key=lambda i:i["score"].pov(board.turn).score(mate_score=100000),reverse=True)
             cp = chosen["score"].pov(board.turn).score(mate_score=100000)

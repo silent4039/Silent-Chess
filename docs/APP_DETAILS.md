@@ -34,7 +34,12 @@ the app keeps its normal taskbar button and close-to-exit behaviour.
 may fit either turn. A question mark marks the estimate until a legal move
 resolves it. Select White or Black once to confirm the turn yourself.
 **Suggest for** controls which side receives suggestions regardless of which
-colour is at the bottom of the screen.
+colour is at the bottom of the screen. It defaults to **Both**.
+
+If a search fails or returns no usable move, Silent Chess retries once even
+when the board stays still. A disconnected Stockfish process is replaced on
+the next request. For persistent failures the panel shows **Engine error**
+and an explanation. Press **Rescan** to try the current board again.
 
 ## Switching games
 
@@ -86,8 +91,10 @@ instant or flawless bullet assistance.
 
 ## Strength and grades
 
-**Use best move** is enabled by default. Turn it off to use the 100–3000
-simulated strength slider. Those values are not calibrated platform ratings.
+**Use best move** is enabled by default. Drag the **Simulated Elo** slider in
+50-point steps or enter an exact value from 100 to 3000 and press Enter.
+Either action selects simulated strength. Turning **Use best move** back on
+preserves that value. Simulated strength is an uncalibrated engine setting.
 
 The control window and the arrow destination show a move-quality badge:
 

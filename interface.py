@@ -20,7 +20,7 @@ FONT = "Segoe UI"
 
 
 def configure_window(root):
-    root.title("Silent Chess")
+    root.title("Silent Chess 1.5.0")
     scale = ctk.ScalingTracker.get_window_scaling(root)
     width = 432
     height = min(742, int((root.winfo_screenheight()-96)/scale))
@@ -135,7 +135,8 @@ def build_analysis(parent, app):
 
     def state_changed(*_):
         current = app.read_quality.get()
-        color = {"Paused": MUTED, "Waiting": "#f4c07e", "Checking": "#f4c07e"}.get(current, ACCENT)
+        color = {"Paused": MUTED, "Waiting": "#f4c07e", "Checking": "#f4c07e",
+                 "Engine error": "#ff9999"}.get(current, ACCENT)
         dot.configure(text_color=color)
         state.configure(text_color=color)
 
@@ -181,41 +182,25 @@ def build_settings(body, app):
     segment(engine, ["Bullet", "Fast", "Deep"], app.speed_mode, app.speed_changed,
             320, 36).pack(fill="x", padx=14, pady=(0, 11))
     rule(engine)
-    strength = row(engine, 15, (11, 12))
+    strength = row(engine, 15, (8, 7))
     label(strength, "Use best move", bold=True).pack(side="left")
-    options = ctk.CTkFrame(engine, fg_color="transparent")
+    switch(strength, app.strongest, app.request_analysis).pack(side="right")
+    options = row(engine, 15, (0, 12))
     entry = ctk.CTkEntry(options, textvariable=app.elo_label, width=62, height=27, justify="center",
                          fg_color=BG, border_color=EDGE, text_color=TEXT, font=(FONT, 12))
     entry.pack(side="right")
-    label(options, "Simulated Elo", size=12, color=MUTED).pack(side="left")
+    label(options, "Simulated Elo", size=13, bold=True).pack(side="left")
 
-    def commit(_=None):
-        try:
-            number = max(100, min(3000, int(app.elo_label.get())))
-        except ValueError:
-            number = app.elo.get()
-        if number != app.elo.get():
-            app.set_strength(number)
-        else:
-            app.elo_label.set(str(number))
-
-    entry.bind("<Return>", commit)
-    entry.bind("<FocusOut>", commit)
-    app.scale = ctk.CTkSlider(options, from_=100, to=3000, number_of_steps=58, width=130,
+    entry.bind("<Return>", lambda _: app.commit_elo(confirm=True))
+    entry.bind("<FocusOut>", lambda _: app.commit_elo())
+    app.scale = ctk.CTkSlider(options, from_=100, to=3000, width=130, scroll_step=1/58,
                               progress_color=ACCENT, button_color=ACCENT, button_hover_color=HOVER,
                               fg_color=EDGE, command=app.strength_slide)
     app.scale.set(app.elo.get())
     app.scale.pack(side="left", fill="x", expand=True, padx=10)
     app.scale.bind("<ButtonRelease-1>", lambda _: app.request_analysis(), add="+")
+    app.scale.bind("<MouseWheel>", lambda _: app.request_analysis(), add="+")
 
-    def toggle_strength():
-        if app.strongest.get():
-            options.pack_forget()
-        else:
-            options.pack(fill="x", padx=15, pady=(0, 12))
-        app.request_analysis()
-
-    switch(strength, app.strongest, toggle_strength).pack(side="right")
     tracking = ctk.CTkFrame(body, fg_color=CARD, corner_radius=14)
     tracking.pack(fill="x")
     for title, choices, variable, command in (

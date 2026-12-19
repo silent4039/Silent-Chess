@@ -9,8 +9,7 @@ Use it for study and games where engine assistance is permitted.
 ## Download
 
 Download [SilentChess.exe from the latest release](https://github.com/silent4039/Silent-Chess/releases/latest/download/SilentChess.exe).
-The latest release may predate this branch. To run these changes, build from
-this checkout using the steps below.
+The matching source archive and SHA256SUMS.txt are included with the release.
 
 ## Controls
 
@@ -23,11 +22,16 @@ this checkout using the steps below.
   pieces and orientation. **Rescan** searches all displays and resumes watching.
 - **Side to move** lets you confirm an estimated turn marked with a question
   mark. In Auto, the first observed move can correct the estimate.
-- **Suggest for** selects Both, White or Black independently of orientation.
-- **Use best move** can be switched off to reveal the simulated Elo controls.
+- **Suggest for** defaults to **Both**. Green arrows show White's moves and
+  purple arrows show Black's. Pick one colour to limit the arrows to its turns.
+- **Simulated Elo** is always visible. Drag the slider or type a value from
+  100 to 3000 and press Enter. **Use best move** restores maximum strength
+  and keeps your last Elo setting.
 
 Exit older copies from their tray menus before opening the executable so F2
 is available. For an unfamiliar 2D theme, display the starting position once.
+The app retries a failed engine search on the same position. If **Engine error**
+persists, select **Rescan** to restart detection and analysis.
 Move grades and simulated Elo are estimates.
 
 See [application details](docs/APP_DETAILS.md) for recognition limits, speed modes,

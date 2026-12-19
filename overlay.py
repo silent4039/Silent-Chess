@@ -100,6 +100,13 @@ class ScreenArrow:
         if clear:
             self.key = self.target = None
 
+    def needs_restore(self):
+        # Windows can unmap an owned overlay when the panel is minimised.
+        # Keep its drawing, but don't let a stale visibility flag suppress it.
+        if self.visible and self.win and not self.win.winfo_viewable():
+            self.visible = False
+        return not self.visible
+
     def show(self, region, move, flipped, color="#63dec0", board=None, my_color=chess.WHITE, markers=False):
         if sys.platform != "win32":
             return
@@ -116,7 +123,7 @@ class ScreenArrow:
         x1, y1, x2, y2 = region
         w, h = x2-x1, y2-y1
         key = region, str(move), flipped, color, board.board_fen() if board and markers else None, my_color, self.quality
-        if key == self.key and self.visible:
+        if key == self.key and not self.needs_restore():
             return
         if key != self.key:
             self.key = key
